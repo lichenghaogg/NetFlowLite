@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Security.Principal;
 
 namespace NetFlowLite.Services;
@@ -29,7 +30,7 @@ public static class AutoStartService
     /// </summary>
     public static bool RestartAsAdministrator(string? extraArgs = null)
     {
-        string? exePath = Environment.ProcessPath;
+        string? exePath = GetCurrentExecutablePath();
         if (string.IsNullOrWhiteSpace(exePath))
             return false;
 
@@ -73,7 +74,7 @@ public static class AutoStartService
 
         if (enable)
         {
-            string? exePath = Environment.ProcessPath;
+            string? exePath = GetCurrentExecutablePath();
             if (string.IsNullOrWhiteSpace(exePath))
                 return (false, "无法获取当前可执行文件路径。");
 
@@ -96,6 +97,23 @@ public static class AutoStartService
                 ? (true, "已关闭开机自启动。")
                 : (false, $"删除自启任务失败：{output}");
         }
+    }
+
+    private static string? GetCurrentExecutablePath()
+    {
+        try
+        {
+            using var current = Process.GetCurrentProcess();
+            string? fileName = current.MainModule?.FileName;
+            if (!string.IsNullOrWhiteSpace(fileName))
+                return fileName;
+        }
+        catch
+        {
+            // 回退至程序集路径
+        }
+
+        return Assembly.GetEntryAssembly()?.Location ?? Assembly.GetExecutingAssembly().Location;
     }
 
     private static (int ExitCode, string Output) RunSchtasks(string arguments)

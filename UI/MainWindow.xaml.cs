@@ -22,8 +22,14 @@ public sealed class TrafficRowViewModel
     private static readonly SolidColorBrush ActiveDownBrush = CreateFrozenBrush(56, 189, 248);
     private static readonly SolidColorBrush ZeroSpeedBrush = CreateFrozenBrush(88, 99, 118);
 
-    public required TrafficDisplayItem Source { get; init; }
-    public required ImageSource Icon { get; init; }
+    public TrafficRowViewModel(TrafficDisplayItem source, ImageSource icon)
+    {
+        Source = source;
+        Icon = icon;
+    }
+
+    public TrafficDisplayItem Source { get; }
+    public ImageSource Icon { get; }
     public string DisplayName => Source.DisplayName;
     public string SubTitle => string.Equals(Source.DisplayName, Source.ProcessName, StringComparison.OrdinalIgnoreCase)
         ? (string.IsNullOrEmpty(Source.ExecutablePath) ? "系统进程" : Path.GetFileName(Source.ExecutablePath))
@@ -394,10 +400,10 @@ public partial class MainWindow : Window
         if (!string.IsNullOrEmpty(keyword))
         {
             query = query.Where(x =>
-                x.DisplayName.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-                x.ProcessName.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-                x.ExecutablePath.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-                x.PidLabel.Contains(keyword, StringComparison.OrdinalIgnoreCase));
+                ContainsIgnoreCase(x.DisplayName, keyword) ||
+                ContainsIgnoreCase(x.ProcessName, keyword) ||
+                ContainsIgnoreCase(x.ExecutablePath, keyword) ||
+                ContainsIgnoreCase(x.PidLabel, keyword));
         }
 
         query = (_sortColumn, _sortDescending) switch
@@ -432,11 +438,7 @@ public partial class MainWindow : Window
         TrafficRowViewModel? reselect = null;
         foreach (var item in items)
         {
-            var vm = new TrafficRowViewModel
-            {
-                Source = item,
-                Icon = _iconService.GetIcon(item.ExecutablePath)
-            };
+            var vm = new TrafficRowViewModel(item, _iconService.GetIcon(item.ExecutablePath));
             _rows.Add(vm);
             if (selectedRowKey != null && string.Equals(item.RowKey, selectedRowKey, StringComparison.Ordinal))
             {
@@ -608,6 +610,12 @@ public partial class MainWindow : Window
             System.Windows.Clipboard.SetText(row.Source.ExecutablePath);
             TxtFooterHint.Text = "已复制路径到剪贴板";
         }
+    }
+
+    private static bool ContainsIgnoreCase(string? text, string keyword)
+    {
+        return !string.IsNullOrEmpty(text) &&
+               text!.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
     private void LocateSelectedExecutable()

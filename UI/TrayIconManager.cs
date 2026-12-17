@@ -89,7 +89,7 @@ public sealed class TrayIconManager : IDisposable
 
         // WinForms NotifyIcon.Text 最长限制 63 字符
         if (text.Length > 63)
-            text = text[..63];
+            text = text.Substring(0, 63);
 
         _notifyIcon.Text = text;
     }

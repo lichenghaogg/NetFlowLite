@@ -324,7 +324,11 @@ public sealed class EtwNetworkMonitor : IDisposable
 
     private static unsafe void ZeroMemory(IntPtr ptr, int size)
     {
-        new Span<byte>((void*)ptr, size).Clear();
+        byte* p = (byte*)ptr;
+        for (int i = 0; i < size; i++)
+        {
+            p[i] = 0;
+        }
     }
 
     public void Dispose()

@@ -1,6 +1,9 @@
+using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Text;
-using System.Text.Json;
 using NetFlowLite.Core;
 using NetFlowLite.Models;
 
@@ -11,10 +14,19 @@ namespace NetFlowLite.Services;
 /// </summary>
 public sealed class StorageService
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    private const uint MOVEFILE_REPLACE_EXISTING = 0x1;
+    private const uint MOVEFILE_WRITE_THROUGH = 0x8;
+
+    private static readonly DataContractJsonSerializerSettings JsonSettings = new()
     {
-        WriteIndented = true
+        UseSimpleDictionaryFormat = true,
+        DateTimeFormat = new DateTimeFormat("yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", CultureInfo.InvariantCulture)
     };
+
+    private static readonly char[] CsvSpecialChars = { ',', '"', '\n', '\r' };
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool MoveFileExW(string existingFileName, string newFileName, uint flags);
 
     private readonly string _rootDir;
     private readonly string _dataDir;
@@ -42,7 +54,7 @@ public sealed class StorageService
             if (File.Exists(_settingsPath))
             {
                 string json = File.ReadAllText(_settingsPath, Encoding.UTF8);
-                var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+                var settings = DeserializeJson<AppSettings>(json);
                 if (settings != null)
                     return settings;
             }
@@ -59,7 +71,7 @@ public sealed class StorageService
     {
         try
         {
-            string json = JsonSerializer.Serialize(settings, JsonOptions);
+            string json = SerializeJson(settings);
             WriteFileAtomic(_settingsPath, json);
         }
         catch
@@ -77,7 +89,21 @@ public sealed class StorageService
         try
         {
             string json = File.ReadAllText(path, Encoding.UTF8);
-            return JsonSerializer.Deserialize<DailyTrafficFile>(json, JsonOptions);
+            var file = DeserializeJson<DailyTrafficFile>(json);
+            if (file != null)
+            {
+                var normalized = new Dictionary<string, DailyAppEntry>(StringComparer.OrdinalIgnoreCase);
+                if (file.Apps != null)
+                {
+                    foreach (var kv in file.Apps)
+                    {
+                        if (kv.Value != null)
+                            normalized[kv.Key] = kv.Value;
+                    }
+                }
+                file.Apps = normalized;
+            }
+            return file;
         }
         catch
         {
@@ -93,7 +119,7 @@ public sealed class StorageService
         try
         {
             string path = GetDailyPath(file.Date);
-            string json = JsonSerializer.Serialize(file, JsonOptions);
+            string json = SerializeJson(file);
             WriteFileAtomic(path, json);
         }
         catch
@@ -114,7 +140,7 @@ public sealed class StorageService
             foreach (string file in Directory.EnumerateFiles(_dataDir, "*.json"))
             {
                 string name = Path.GetFileNameWithoutExtension(file);
-                if (DateOnly.TryParseExact(name, "yyyy-MM-dd", out _))
+                if (DateTime.TryParseExact(name, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
                 {
                     dates.Add(name);
                 }
@@ -184,17 +210,43 @@ public sealed class StorageService
 
     private string GetDailyPath(string date) => Path.Combine(_dataDir, $"{date}.json");
 
+    private static string SerializeJson<T>(T value)
+    {
+        var serializer = new DataContractJsonSerializer(typeof(T), JsonSettings);
+        using var stream = new MemoryStream();
+        using (var writer = JsonReaderWriterFactory.CreateJsonWriter(stream, Encoding.UTF8, ownsStream: false, indent: true, indentChars: "  "))
+        {
+            serializer.WriteObject(writer, value);
+            writer.Flush();
+        }
+
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
+
+    private static T? DeserializeJson<T>(string json) where T : class
+    {
+        var serializer = new DataContractJsonSerializer(typeof(T), JsonSettings);
+        byte[] bytes = Encoding.UTF8.GetBytes(json);
+        using var stream = new MemoryStream(bytes);
+        return serializer.ReadObject(stream) as T;
+    }
+
     private static void WriteFileAtomic(string targetPath, string content)
     {
         string tempPath = $"{targetPath}.tmp";
         File.WriteAllText(tempPath, content, new UTF8Encoding(false));
-        File.Move(tempPath, targetPath, overwrite: true);
+        if (!MoveFileExW(tempPath, targetPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            if (File.Exists(targetPath))
+                File.Delete(targetPath);
+            File.Move(tempPath, targetPath);
+        }
     }
 
     private static string Csv(string? value)
     {
         string text = value ?? string.Empty;
-        if (text.Contains(',') || text.Contains('"') || text.Contains('\n') || text.Contains('\r'))
+        if (text.IndexOfAny(CsvSpecialChars) >= 0)
         {
             return $"\"{text.Replace("\"", "\"\"")}\"";
         }

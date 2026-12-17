@@ -72,7 +72,7 @@ public partial class App : System.Windows.Application
         _aggregator.DayRolledOver += (_, rolledFile) => _storage.SaveDaily(rolledFile);
         _aggregator.AlertTriggered += alert =>
         {
-            Dispatcher.BeginInvoke(() => _trayManager?.ShowAlertBalloon(alert.Title, alert.Message, alert.IsWarning));
+            Dispatcher.BeginInvoke(new Action(() => _trayManager?.ShowAlertBalloon(alert.Title, alert.Message, alert.IsWarning)));
         };
 
         // 启动原生 ETW 内核网络流量监控
@@ -232,7 +232,7 @@ public partial class App : System.Windows.Application
             {
                 if (_activateEvent.WaitOne(500))
                 {
-                    Dispatcher.BeginInvoke(() => _mainWindow?.ShowAndActivate());
+                    Dispatcher.BeginInvoke(new Action(() => _mainWindow?.ShowAndActivate()));
                 }
             }
         }, token);

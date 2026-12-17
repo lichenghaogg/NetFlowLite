@@ -30,7 +30,7 @@ public sealed class IconService
         if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath))
             return _defaultIcon;
 
-        return _cache.GetOrAdd(executablePath, path =>
+        return _cache.GetOrAdd(executablePath!, path =>
         {
             try
             {

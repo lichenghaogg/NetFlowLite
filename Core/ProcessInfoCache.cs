@@ -180,11 +180,11 @@ public sealed class ProcessInfoCache
             {
                 var info = FileVersionInfo.GetVersionInfo(path);
                 string? desc = info.FileDescription?.Trim();
-                if (!string.IsNullOrWhiteSpace(desc) && desc.Length <= 48)
+                if (!string.IsNullOrWhiteSpace(desc) && desc!.Length <= 48)
                     return desc;
 
                 string? prod = info.ProductName?.Trim();
-                if (!string.IsNullOrWhiteSpace(prod) && prod.Length <= 48)
+                if (!string.IsNullOrWhiteSpace(prod) && prod!.Length <= 48)
                     return prod;
             }
             catch

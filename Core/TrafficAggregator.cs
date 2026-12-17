@@ -134,7 +134,7 @@ public sealed class TrafficAggregator
     public LiveTrafficSnapshot Tick(AppSettings settings)
     {
         DateTime nowUtc = DateTime.UtcNow;
-        double elapsedSeconds = Math.Clamp((nowUtc - _lastTickUtc).TotalSeconds, 0.25, 5.0);
+        double elapsedSeconds = Math.Max(0.25, Math.Min(5.0, (nowUtc - _lastTickUtc).TotalSeconds));
         _lastTickUtc = nowUtc;
 
         string todayDate = DateTime.Now.ToString("yyyy-MM-dd");
