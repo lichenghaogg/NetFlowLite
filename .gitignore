@@ -1,0 +1,20 @@
+# .NET 构建与发布产物
+bin/
+obj/
+publish/
+out/
+
+# IDE 与编辑器缓存
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# 临时与日志文件
+*.log
+*.tmp
+Thumbs.db
+Desktop.ini
