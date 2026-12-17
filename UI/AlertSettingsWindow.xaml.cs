@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
 using NetFlowLite.Models;
 
 namespace NetFlowLite.UI;
@@ -13,10 +14,13 @@ public partial class AlertSettingsWindow : Window
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-    public AlertSettingsWindow(AppSettings settings)
+    public AlertSettingsWindow(AppSettings settings, ImageSource? windowIcon = null)
     {
         InitializeComponent();
         _settings = settings;
+
+        if (windowIcon != null)
+            Icon = windowIcon;
 
         SourceInitialized += (_, _) => EnableDarkTitleBar();
 
@@ -33,7 +37,10 @@ public partial class AlertSettingsWindow : Window
     {
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         int dark = 1;
-        DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
+        if (DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int)) != 0)
+        {
+            DwmSetWindowAttribute(hwnd, 19, ref dark, sizeof(int));
+        }
     }
 
     private void OnSaveClick(object sender, RoutedEventArgs e)
