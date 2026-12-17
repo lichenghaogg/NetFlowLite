@@ -21,7 +21,7 @@ public sealed class EtwNetworkMonitor : IDisposable
     private static readonly Guid SessionGuid = new("d87d3c61-9b14-4d28-9f5c-618a74c2e109");
 
     private readonly Action<int, bool, long> _onTraffic;
-    private readonly Func<bool> _shouldIgnoreLoopback;
+    private volatile bool _ignoreLoopback;
 
     private ulong _sessionHandle;
     private ulong _traceHandle = EtwNative.INVALID_PROCESSTRACE_HANDLE;
@@ -35,10 +35,10 @@ public sealed class EtwNetworkMonitor : IDisposable
     public MonitorState State { get; private set; } = MonitorState.Stopped;
     public string StatusMessage { get; private set; } = "未启动";
 
-    public EtwNetworkMonitor(Action<int, bool, long> onTraffic, Func<bool> shouldIgnoreLoopback)
+    public EtwNetworkMonitor(Action<int, bool, long> onTraffic, bool ignoreLoopback)
     {
         _onTraffic = onTraffic;
-        _shouldIgnoreLoopback = shouldIgnoreLoopback;
+        _ignoreLoopback = ignoreLoopback;
 
         // 启动前验证 x64 结构体精确尺寸，防止任何平台偏移错误
         if (IntPtr.Size == 8)
@@ -47,6 +47,11 @@ public sealed class EtwNetworkMonitor : IDisposable
             Debug.Assert(Marshal.SizeOf<EtwNative.EVENT_TRACE_LOGFILEW>() == 448);
             Debug.Assert(Marshal.SizeOf<EtwNative.EVENT_RECORD>() == 112);
         }
+    }
+
+    public void SetIgnoreLoopback(bool ignore)
+    {
+        _ignoreLoopback = ignore;
     }
 
     public bool Start()
@@ -234,7 +239,7 @@ public sealed class EtwNetworkMonitor : IDisposable
         if (size == 0)
             return;
 
-        if (_shouldIgnoreLoopback())
+        if (_ignoreLoopback)
         {
             if (!isIpv6 && record.UserDataLength >= 16)
             {

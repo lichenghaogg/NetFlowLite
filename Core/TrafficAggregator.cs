@@ -35,10 +35,12 @@ public sealed class LiveTrafficSnapshot
 }
 
 /// <summary>
-/// 线程安全的实时流量聚合器：负责原子累计、每秒速率结算、按日累计汇总、跨日切换与异常告警检测。
+/// 线程安全的实时流量聚合器：负责原子累计、每秒速率结算、按日累计汇总、跨日切换、波形缓冲与异常告警检测。
 /// </summary>
 public sealed class TrafficAggregator
 {
+    public const int SparklineCapacity = 45;
+
     private sealed class PidCounter
     {
         public long PendingUpload;
@@ -48,6 +50,7 @@ public sealed class TrafficAggregator
         public long LastUploadSpeed;
         public long LastDownloadSpeed;
         public DateTime LastActiveUtc;
+        public ProcessMetadata? CachedMeta;
     }
 
     private sealed class AlertTracker
@@ -62,10 +65,15 @@ public sealed class TrafficAggregator
     private readonly ConcurrentDictionary<int, PidCounter> _pidCounters = new();
     private readonly Dictionary<string, DailyAppEntry> _todayApps = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, AlertTracker> _alertTrackers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly long[] _upSpeedRing = new long[SparklineCapacity];
+    private readonly long[] _downSpeedRing = new long[SparklineCapacity];
     private readonly object _sync = new();
 
     private string _currentDate;
     private DateTime _lastTickUtc = DateTime.UtcNow;
+    private int _ringHead;
+    private int _ticksUntilCleanup = 60;
+    private volatile bool _isDirty;
 
     public event Action<TrafficAlertEvent>? AlertTriggered;
     public event Action<string, DailyTrafficFile>? DayRolledOver;
@@ -75,6 +83,8 @@ public sealed class TrafficAggregator
         _processCache = processCache;
         _currentDate = DateTime.Now.ToString("yyyy-MM-dd");
     }
+
+    public bool IsDirty => _isDirty;
 
     public string CurrentDate
     {
@@ -114,6 +124,23 @@ public sealed class TrafficAggregator
     }
 
     /// <summary>
+    /// 将近 45 秒上下行速率按时间顺序复制到调用方缓冲区（零堆分配）。
+    /// </summary>
+    public void CopySpeedHistory(long[] upDest, long[] downDest)
+    {
+        lock (_sync)
+        {
+            int count = Math.Min(SparklineCapacity, Math.Min(upDest.Length, downDest.Length));
+            for (int i = 0; i < count; i++)
+            {
+                int idx = (_ringHead + i) % SparklineCapacity;
+                upDest[i] = _upSpeedRing[idx];
+                downDest[i] = _downSpeedRing[idx];
+            }
+        }
+    }
+
+    /// <summary>
     /// ETW 热路径调用：纯原子计数，极低延迟，不加锁。
     /// </summary>
     public void RecordBytes(int pid, bool isUpload, long bytes)
@@ -130,8 +157,9 @@ public sealed class TrafficAggregator
 
     /// <summary>
     /// 每秒触发一次：计算实时速率、合并今日累计、执行异常流量告警并输出界面快照。
+    /// 当主窗口隐藏在托盘时，传入 includeItemList=false 可跳过列表对象构造与空闲进程查询，极大降低后台 CPU 与 GC 开销。
     /// </summary>
-    public LiveTrafficSnapshot Tick(AppSettings settings)
+    public LiveTrafficSnapshot Tick(AppSettings settings, bool includeItemList = true)
     {
         DateTime nowUtc = DateTime.UtcNow;
         double elapsedSeconds = Math.Max(0.25, Math.Min(5.0, (nowUtc - _lastTickUtc).TotalSeconds));
@@ -147,11 +175,12 @@ public sealed class TrafficAggregator
         long todayTotalDown = 0;
         int activeCount = 0;
 
-        var appSpeedMap = new Dictionary<string, (long UpBps, long DownBps, int ActivePids, DailyAppEntry Entry)>(
-            StringComparer.OrdinalIgnoreCase);
-        var perPidItems = new List<TrafficDisplayItem>();
-        var activePidSet = new HashSet<int>();
-        var alertsToEmit = new List<TrafficAlertEvent>();
+        Dictionary<string, (long UpBps, long DownBps, int ActivePids)>? appSpeedMap = null;
+        List<TrafficDisplayItem>? perPidItems = includeItemList && !settings.MergeSameAppProcesses
+            ? new List<TrafficDisplayItem>()
+            : null;
+        HashSet<int>? activePidSet = null;
+        List<TrafficAlertEvent>? alertsToEmit = null;
 
         lock (_sync)
         {
@@ -163,6 +192,17 @@ public sealed class TrafficAggregator
                 _currentDate = todayDate;
                 _todayApps.Clear();
                 _alertTrackers.Clear();
+                _isDirty = false;
+            }
+
+            bool needCleanup = false;
+            _ticksUntilCleanup--;
+            if (_ticksUntilCleanup <= 0)
+            {
+                _ticksUntilCleanup = 60;
+                needCleanup = _pidCounters.Count > 64;
+                if (needCleanup)
+                    activePidSet = new HashSet<int>();
             }
 
             foreach (var kv in _pidCounters)
@@ -172,28 +212,40 @@ public sealed class TrafficAggregator
 
                 long deltaUp = Interlocked.Exchange(ref counter.PendingUpload, 0);
                 long deltaDown = Interlocked.Exchange(ref counter.PendingDownload, 0);
+                bool hasDelta = deltaUp > 0 || deltaDown > 0;
 
-                long upBps = (long)Math.Round(deltaUp / elapsedSeconds);
-                long downBps = (long)Math.Round(deltaDown / elapsedSeconds);
-
-                counter.LastUploadSpeed = upBps;
-                counter.LastDownloadSpeed = downBps;
-
-                if (deltaUp > 0 || deltaDown > 0)
+                if (hasDelta)
                 {
                     counter.SessionUpload += deltaUp;
                     counter.SessionDownload += deltaDown;
                     counter.LastActiveUtc = nowUtc;
                     activeCount++;
-                    activePidSet.Add(pid);
+                    _isDirty = true;
+                    activePidSet?.Add(pid);
                 }
 
-                // 若长时间无流量且已不在本次会话产生数据，可忽略
+                // 后台隐藏模式：本秒无流量变化的空闲进程完全跳过，不触发任何系统调用与对象分配
+                if (!hasDelta && !includeItemList)
+                {
+                    counter.LastUploadSpeed = 0;
+                    counter.LastDownloadSpeed = 0;
+                    continue;
+                }
+
                 bool hasSessionTraffic = counter.SessionUpload > 0 || counter.SessionDownload > 0;
-                if (!hasSessionTraffic && upBps == 0 && downBps == 0)
+                if (!hasSessionTraffic && !hasDelta)
                     continue;
 
-                var meta = _processCache.Resolve(pid);
+                // 有新流量时刷新进程元信息（含 PID 复用校验）；空闲进程直接复用已缓存元信息
+                ProcessMetadata meta = hasDelta || counter.CachedMeta == null
+                    ? _processCache.Resolve(pid)
+                    : counter.CachedMeta;
+                counter.CachedMeta = meta;
+
+                long upBps = hasDelta ? (long)Math.Round(deltaUp / elapsedSeconds) : 0;
+                long downBps = hasDelta ? (long)Math.Round(deltaDown / elapsedSeconds) : 0;
+                counter.LastUploadSpeed = upBps;
+                counter.LastDownloadSpeed = downBps;
 
                 if (!_todayApps.TryGetValue(meta.AppKey, out var dailyEntry))
                 {
@@ -215,30 +267,27 @@ public sealed class TrafficAggregator
                         dailyEntry.DisplayName = meta.DisplayName;
                 }
 
-                if (deltaUp > 0 || deltaDown > 0)
+                if (hasDelta)
                 {
                     dailyEntry.UploadBytes += deltaUp;
                     dailyEntry.DownloadBytes += deltaDown;
                     dailyEntry.LastSeenUtc = nowUtc;
+
+                    totalUpSpeed += upBps;
+                    totalDownSpeed += downBps;
+
+                    appSpeedMap ??= new Dictionary<string, (long, long, int)>(StringComparer.OrdinalIgnoreCase);
+                    if (appSpeedMap.TryGetValue(meta.AppKey, out var agg))
+                    {
+                        appSpeedMap[meta.AppKey] = (agg.UpBps + upBps, agg.DownBps + downBps, agg.ActivePids + 1);
+                    }
+                    else
+                    {
+                        appSpeedMap[meta.AppKey] = (upBps, downBps, 1);
+                    }
                 }
 
-                totalUpSpeed += upBps;
-                totalDownSpeed += downBps;
-
-                if (appSpeedMap.TryGetValue(meta.AppKey, out var agg))
-                {
-                    appSpeedMap[meta.AppKey] = (
-                        agg.UpBps + upBps,
-                        agg.DownBps + downBps,
-                        agg.ActivePids + (upBps > 0 || downBps > 0 ? 1 : 0),
-                        dailyEntry);
-                }
-                else
-                {
-                    appSpeedMap[meta.AppKey] = (upBps, downBps, upBps > 0 || downBps > 0 ? 1 : 0, dailyEntry);
-                }
-
-                if (!settings.MergeSameAppProcesses)
+                if (perPidItems != null)
                 {
                     perPidItems.Add(new TrafficDisplayItem
                     {
@@ -257,21 +306,34 @@ public sealed class TrafficAggregator
                 }
             }
 
-            // 汇总今日全局总流量并补充今日曾有流量但进程已关闭的软件
-            var mergedItems = new List<TrafficDisplayItem>();
-            var activeAppKeysInPidMode = new HashSet<string>(perPidItems.Select(x => x.AppKey), StringComparer.OrdinalIgnoreCase);
+            // 写入近 45 秒固定环形波形缓冲（零分配）
+            _upSpeedRing[_ringHead] = totalUpSpeed;
+            _downSpeedRing[_ringHead] = totalDownSpeed;
+            _ringHead = (_ringHead + 1) % SparklineCapacity;
+
+            List<TrafficDisplayItem>? mergedItems = includeItemList && settings.MergeSameAppProcesses
+                ? new List<TrafficDisplayItem>(_todayApps.Count)
+                : null;
+            HashSet<string>? activeAppKeysInPidMode = perPidItems != null
+                ? new HashSet<string>(perPidItems.Select(x => x.AppKey), StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            bool checkAlerts = settings.EnableAlerts;
 
             foreach (var daily in _todayApps.Values)
             {
                 todayTotalUp += daily.UploadBytes;
                 todayTotalDown += daily.DownloadBytes;
 
-                appSpeedMap.TryGetValue(daily.AppKey, out var live);
+                (long UpBps, long DownBps, int ActivePids) live = default;
+                appSpeedMap?.TryGetValue(daily.AppKey, out live);
 
-                // 告警检测按软件维度执行（防止单个浏览器多进程重复轰炸通知）
-                EvaluateAlertsUnlocked(daily, live.UpBps, live.DownBps, settings, nowUtc, alertsToEmit);
+                if (checkAlerts)
+                {
+                    EvaluateAlertsUnlocked(daily, live.UpBps, live.DownBps, settings, nowUtc, ref alertsToEmit);
+                }
 
-                if (settings.MergeSameAppProcesses)
+                if (mergedItems != null)
                 {
                     mergedItems.Add(new TrafficDisplayItem
                     {
@@ -288,9 +350,11 @@ public sealed class TrafficAggregator
                         PeriodDownloadBytes = daily.DownloadBytes
                     });
                 }
-                else if (!activeAppKeysInPidMode.Contains(daily.AppKey) && daily.TotalBytes > 0)
+                else if (perPidItems != null &&
+                         activeAppKeysInPidMode != null &&
+                         !activeAppKeysInPidMode.Contains(daily.AppKey) &&
+                         daily.TotalBytes > 0)
                 {
-                    // 今日运行过但当前已退出的软件，仍保留在今日账单中
                     perPidItems.Add(new TrafficDisplayItem
                     {
                         RowKey = $"exited:{daily.AppKey}",
@@ -308,10 +372,14 @@ public sealed class TrafficAggregator
                 }
             }
 
-            // 定期清理长时间无活动且已退出进程的 PID 计数
-            CleanupOldPidCounters(nowUtc, activePidSet);
+            if (needCleanup && activePidSet != null)
+            {
+                CleanupOldPidCounters(nowUtc, activePidSet);
+            }
 
-            var finalItems = settings.MergeSameAppProcesses ? mergedItems : perPidItems;
+            IReadOnlyList<TrafficDisplayItem> finalItems = !includeItemList
+                ? Array.Empty<TrafficDisplayItem>()
+                : (mergedItems ?? perPidItems ?? (IReadOnlyList<TrafficDisplayItem>)Array.Empty<TrafficDisplayItem>());
 
             var snapshot = new LiveTrafficSnapshot
             {
@@ -324,17 +392,17 @@ public sealed class TrafficAggregator
                 Items = finalItems
             };
 
-            // 锁外派发事件
             if (rolledFile != null && rolledDate != null)
             {
                 Task.Run(() => DayRolledOver?.Invoke(rolledDate, rolledFile));
             }
 
-            if (alertsToEmit.Count > 0)
+            if (alertsToEmit is { Count: > 0 })
             {
+                var batch = alertsToEmit;
                 Task.Run(() =>
                 {
-                    foreach (var alert in alertsToEmit)
+                    foreach (var alert in batch)
                         AlertTriggered?.Invoke(alert);
                 });
             }
@@ -349,9 +417,16 @@ public sealed class TrafficAggregator
         long downBps,
         AppSettings settings,
         DateTime nowUtc,
-        List<TrafficAlertEvent> alerts)
+        ref List<TrafficAlertEvent>? alerts)
     {
-        if (!settings.EnableAlerts)
+        bool hasSpeed = upBps > 0 || downBps > 0;
+        long dailyThresholdBytes = settings.DailyTotalAlertGB > 0
+            ? (long)(settings.DailyTotalAlertGB * 1024 * 1024 * 1024)
+            : 0;
+        bool exceedsDaily = dailyThresholdBytes > 0 && entry.TotalBytes >= dailyThresholdBytes;
+
+        // 既无实时流量又未达日累计阈值且没有追踪器时，直接跳过避免无谓分配 AlertTracker
+        if (!hasSpeed && !exceedsDaily && !_alertTrackers.ContainsKey(entry.AppKey))
             return;
 
         if (!_alertTrackers.TryGetValue(entry.AppKey, out var tracker))
@@ -374,6 +449,7 @@ public sealed class TrafficAggregator
                 {
                     tracker.LastSpeedAlertUtc = nowUtc;
                     tracker.SustainedUploadSeconds = 0;
+                    alerts ??= new List<TrafficAlertEvent>(2);
                     alerts.Add(new TrafficAlertEvent(
                         "高上行流量提醒",
                         $"{entry.DisplayName} 当前上行达 {Services.ByteFormatter.FormatSpeed(upBps)}（阈值 {settings.UploadSpeedAlertMBps:0.##} MB/s）",
@@ -397,6 +473,7 @@ public sealed class TrafficAggregator
                 {
                     tracker.LastSpeedAlertUtc = nowUtc;
                     tracker.SustainedDownloadSeconds = 0;
+                    alerts ??= new List<TrafficAlertEvent>(2);
                     alerts.Add(new TrafficAlertEvent(
                         "高下行流量提醒",
                         $"{entry.DisplayName} 当前下行达 {Services.ByteFormatter.FormatSpeed(downBps)}（阈值 {settings.DownloadSpeedAlertMBps:0.##} MB/s）",
@@ -410,25 +487,19 @@ public sealed class TrafficAggregator
         }
 
         // 3. 单软件今日大流量累计提醒（每日仅触发一次）
-        if (settings.DailyTotalAlertGB > 0 && !tracker.DailyTotalAlerted)
+        if (exceedsDaily && !tracker.DailyTotalAlerted)
         {
-            long thresholdBytes = (long)(settings.DailyTotalAlertGB * 1024 * 1024 * 1024);
-            if (entry.TotalBytes >= thresholdBytes)
-            {
-                tracker.DailyTotalAlerted = true;
-                alerts.Add(new TrafficAlertEvent(
-                    "单日累计大流量提醒",
-                    $"{entry.DisplayName} 今日累计流量已达 {Services.ByteFormatter.FormatBytes(entry.TotalBytes)}（↑{Services.ByteFormatter.FormatBytes(entry.UploadBytes)} / ↓{Services.ByteFormatter.FormatBytes(entry.DownloadBytes)}）",
-                    true));
-            }
+            tracker.DailyTotalAlerted = true;
+            alerts ??= new List<TrafficAlertEvent>(2);
+            alerts.Add(new TrafficAlertEvent(
+                "单日累计大流量提醒",
+                $"{entry.DisplayName} 今日累计流量已达 {Services.ByteFormatter.FormatBytes(entry.TotalBytes)}（↑{Services.ByteFormatter.FormatBytes(entry.UploadBytes)} / ↓{Services.ByteFormatter.FormatBytes(entry.DownloadBytes)}）",
+                true));
         }
     }
 
     private void CleanupOldPidCounters(DateTime nowUtc, HashSet<int> activePidSet)
     {
-        if (_pidCounters.Count <= 200)
-            return;
-
         DateTime expire = nowUtc.AddMinutes(-30);
         foreach (var kv in _pidCounters)
         {
@@ -442,26 +513,135 @@ public sealed class TrafficAggregator
     }
 
     /// <summary>
-    /// 导出当前当日汇总用于持久化落盘。
+    /// 只读构建一份当前界面快照（不消费待结算字节，也不扰动 1 秒速率波形周期），供展开窗口或切换合并模式时瞬时刷新。
+    /// </summary>
+    public LiveTrafficSnapshot GetDisplaySnapshot(AppSettings settings)
+    {
+        lock (_sync)
+        {
+            long totalUpSpeed = 0;
+            long totalDownSpeed = 0;
+            long todayTotalUp = 0;
+            long todayTotalDown = 0;
+            int activeCount = 0;
+
+            var appSpeedMap = new Dictionary<string, (long UpBps, long DownBps, int ActivePids)>(StringComparer.OrdinalIgnoreCase);
+            var perPidItems = settings.MergeSameAppProcesses ? null : new List<TrafficDisplayItem>();
+
+            foreach (var kv in _pidCounters)
+            {
+                int pid = kv.Key;
+                PidCounter counter = kv.Value;
+                long upBps = counter.LastUploadSpeed;
+                long downBps = counter.LastDownloadSpeed;
+                bool isActive = upBps > 0 || downBps > 0;
+
+                if (counter.SessionUpload == 0 && counter.SessionDownload == 0 && !isActive)
+                    continue;
+
+                ProcessMetadata meta = counter.CachedMeta ?? _processCache.Resolve(pid);
+                counter.CachedMeta = meta;
+
+                if (isActive)
+                {
+                    activeCount++;
+                    totalUpSpeed += upBps;
+                    totalDownSpeed += downBps;
+
+                    if (appSpeedMap.TryGetValue(meta.AppKey, out var agg))
+                        appSpeedMap[meta.AppKey] = (agg.UpBps + upBps, agg.DownBps + downBps, agg.ActivePids + 1);
+                    else
+                        appSpeedMap[meta.AppKey] = (upBps, downBps, 1);
+                }
+
+                perPidItems?.Add(new TrafficDisplayItem
+                {
+                    RowKey = $"pid:{pid}",
+                    AppKey = meta.AppKey,
+                    Pid = pid,
+                    PidLabel = pid.ToString(),
+                    ProcessName = meta.ProcessName,
+                    DisplayName = meta.DisplayName,
+                    ExecutablePath = meta.ExecutablePath,
+                    UploadSpeedBps = upBps,
+                    DownloadSpeedBps = downBps,
+                    PeriodUploadBytes = counter.SessionUpload,
+                    PeriodDownloadBytes = counter.SessionDownload
+                });
+            }
+
+            var mergedItems = settings.MergeSameAppProcesses ? new List<TrafficDisplayItem>(_todayApps.Count) : null;
+            var activeAppKeysInPidMode = perPidItems != null
+                ? new HashSet<string>(perPidItems.Select(x => x.AppKey), StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            foreach (var daily in _todayApps.Values)
+            {
+                todayTotalUp += daily.UploadBytes;
+                todayTotalDown += daily.DownloadBytes;
+                appSpeedMap.TryGetValue(daily.AppKey, out var live);
+
+                if (mergedItems != null)
+                {
+                    mergedItems.Add(new TrafficDisplayItem
+                    {
+                        RowKey = $"app:{daily.AppKey}",
+                        AppKey = daily.AppKey,
+                        Pid = null,
+                        PidLabel = live.ActivePids > 0 ? $"{live.ActivePids} 进程" : "已退出",
+                        ProcessName = daily.ProcessName,
+                        DisplayName = daily.DisplayName,
+                        ExecutablePath = daily.ExecutablePath,
+                        UploadSpeedBps = live.UpBps,
+                        DownloadSpeedBps = live.DownBps,
+                        PeriodUploadBytes = daily.UploadBytes,
+                        PeriodDownloadBytes = daily.DownloadBytes
+                    });
+                }
+                else if (perPidItems != null &&
+                         activeAppKeysInPidMode != null &&
+                         !activeAppKeysInPidMode.Contains(daily.AppKey) &&
+                         daily.TotalBytes > 0)
+                {
+                    perPidItems.Add(new TrafficDisplayItem
+                    {
+                        RowKey = $"exited:{daily.AppKey}",
+                        AppKey = daily.AppKey,
+                        Pid = null,
+                        PidLabel = "已退出",
+                        ProcessName = daily.ProcessName,
+                        DisplayName = daily.DisplayName,
+                        ExecutablePath = daily.ExecutablePath,
+                        UploadSpeedBps = 0,
+                        DownloadSpeedBps = 0,
+                        PeriodUploadBytes = daily.UploadBytes,
+                        PeriodDownloadBytes = daily.DownloadBytes
+                    });
+                }
+            }
+
+            return new LiveTrafficSnapshot
+            {
+                CurrentDate = _currentDate,
+                TotalUploadSpeedBps = totalUpSpeed,
+                TotalDownloadSpeedBps = totalDownSpeed,
+                TodayTotalUploadBytes = todayTotalUp,
+                TodayTotalDownloadBytes = todayTotalDown,
+                ActiveProcessCount = activeCount,
+                Items = mergedItems ?? perPidItems ?? (IReadOnlyList<TrafficDisplayItem>)Array.Empty<TrafficDisplayItem>()
+            };
+        }
+    }
+
+    /// <summary>
+    /// 导出当前当日汇总用于持久化落盘，并清除脏标记。
     /// </summary>
     public DailyTrafficFile CreateTodaySnapshotForSave()
     {
         lock (_sync)
         {
+            _isDirty = false;
             return BuildDailyFileUnlocked(_currentDate);
-        }
-    }
-
-    /// <summary>
-    /// 清空今日统计数据（用户点击“清空今日统计”时调用）。
-    /// </summary>
-    public void ResetToday()
-    {
-        lock (_sync)
-        {
-            _todayApps.Clear();
-            _alertTrackers.Clear();
-            _pidCounters.Clear();
         }
     }
 

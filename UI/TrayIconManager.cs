@@ -14,6 +14,7 @@ public sealed class TrayIconManager : IDisposable
     private readonly NotifyIcon _notifyIcon;
     private readonly ToolStripMenuItem _autoStartMenuItem;
     private readonly Icon _appIcon;
+    private string _lastTooltipText = string.Empty;
 
     public event Action? ToggleMainWindowRequested;
     public event Action? OpenSettingsRequested;
@@ -91,6 +92,11 @@ public sealed class TrayIconManager : IDisposable
         if (text.Length > 63)
             text = text.Substring(0, 63);
 
+        // 内容未变化时跳过 Shell_NotifyIconW 跨进程 IPC 调用
+        if (string.Equals(text, _lastTooltipText, StringComparison.Ordinal))
+            return;
+
+        _lastTooltipText = text;
         _notifyIcon.Text = text;
     }
 

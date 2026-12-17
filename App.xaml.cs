@@ -28,6 +28,7 @@ public partial class App : System.Windows.Application
 
     private DispatcherTimer? _tickTimer;
     private int _saveCountdownSeconds = 30;
+    private bool _autoStartEnabled;
     private bool _isShuttingDown;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -58,7 +59,7 @@ public partial class App : System.Windows.Application
 
         StartSingleInstanceListener();
 
-        // 初始化核心服务
+        // 初始化轻量核心服务（零进程外调用、秒级冷启动）
         _storage = new StorageService();
         _settings = _storage.LoadSettings();
         _processCache = new ProcessInfoCache();
@@ -78,21 +79,15 @@ public partial class App : System.Windows.Application
         // 启动原生 ETW 内核网络流量监控
         _monitor = new EtwNetworkMonitor(
             (pid, isUpload, bytes) => _aggregator.RecordBytes(pid, isUpload, bytes),
-            () => _settings.IgnoreLoopback);
+            _settings.IgnoreLoopback);
         _monitor.Start();
 
-        // 初始化主窗口（默认可隐藏驻留托盘）
-        _mainWindow = new MainWindow(_settings, _storage, _aggregator, _monitor, _iconService);
-        _mainWindow.AutoStartChanged += enabled => _trayManager?.SyncAutoStartChecked(enabled);
-        _mainWindow.RestartAsAdminRequested += HandleRestartAsAdmin;
-
-        // 初始化系统托盘
+        // 初始化系统托盘（开机静默启动时不预先创建 MainWindow，大幅节省启动耗时与常驻内存）
         _trayManager = new TrayIconManager();
-        _trayManager.SyncAutoStartChecked(AutoStartService.IsAutoStartEnabled());
         _trayManager.ToggleMainWindowRequested += ToggleMainWindow;
-        _trayManager.OpenSettingsRequested += () => _mainWindow.OpenSettingsDialog();
-        _trayManager.ExportCsvRequested += () => _mainWindow.ExportCurrentViewCsv();
-        _trayManager.AutoStartToggled += enabled => _mainWindow.SetAutoStartFromExternal(enabled);
+        _trayManager.OpenSettingsRequested += OpenSettingsDialog;
+        _trayManager.ExportCsvRequested += () => GetOrCreateMainWindow().ExportCurrentViewCsv();
+        _trayManager.AutoStartToggled += HandleAutoStartToggle;
         _trayManager.OpenDataFolderRequested += () =>
         {
             try
@@ -106,10 +101,25 @@ public partial class App : System.Windows.Application
         };
         _trayManager.ExitRequested += ShutdownGracefully;
 
+        // 异步单次查询开机自启状态（避免启动时同步阻塞 UI 线程拉起 schtasks.exe）
+        Task.Run(() => AutoStartService.IsAutoStartEnabled()).ContinueWith(t =>
+        {
+            if (t.IsCompleted && !t.IsFaulted && !_isShuttingDown)
+            {
+                bool enabled = t.Result;
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _autoStartEnabled = enabled;
+                    _trayManager?.SyncAutoStartChecked(enabled);
+                    _mainWindow?.SyncAutoStartUi(enabled);
+                }));
+            }
+        });
+
         // 监听系统关机/注销，确保退出前保存当日统计
         SessionEnding += (_, _) => PersistAndCleanup();
 
-        // 每秒定时结算实时速率并刷新托盘/界面，每 30 秒自动落盘今日数据
+        // 每秒定时结算实时速率并刷新托盘/界面，每 30 秒仅在有新流量写入时落盘
         _tickTimer = new DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(1)
@@ -117,13 +127,34 @@ public partial class App : System.Windows.Application
         _tickTimer.Tick += OnTick;
         _tickTimer.Start();
 
-        // 立即做一次首帧刷新
-        OnTick(this, EventArgs.Empty);
-
         if (!startMinimized)
         {
-            _mainWindow.ShowAndActivate();
+            var win = GetOrCreateMainWindow();
+            OnTick(this, EventArgs.Empty);
+            win.ShowAndActivate();
         }
+        else
+        {
+            OnTick(this, EventArgs.Empty);
+        }
+    }
+
+    private MainWindow GetOrCreateMainWindow()
+    {
+        if (_mainWindow != null)
+            return _mainWindow;
+
+        _mainWindow = new MainWindow(
+            _settings!,
+            _storage!,
+            _aggregator!,
+            _monitor!,
+            _iconService!,
+            _autoStartEnabled);
+        _mainWindow.AutoStartToggled += HandleAutoStartToggle;
+        _mainWindow.OpenSettingsRequested += OpenSettingsDialog;
+        _mainWindow.RestartAsAdminRequested += HandleRestartAsAdmin;
+        return _mainWindow;
     }
 
     private void OnTick(object? sender, EventArgs e)
@@ -131,35 +162,94 @@ public partial class App : System.Windows.Application
         if (_aggregator == null || _settings == null || _monitor == null || _storage == null)
             return;
 
-        var snapshot = _aggregator.Tick(_settings);
+        bool windowVisible = _mainWindow != null && _mainWindow.IsVisible;
+        var snapshot = _aggregator.Tick(_settings, includeItemList: windowVisible);
+
         _trayManager?.UpdateSpeedTooltip(
             snapshot.TotalUploadSpeedBps,
             snapshot.TotalDownloadSpeedBps,
             _monitor.State == MonitorState.Running);
 
-        _mainWindow?.ApplyLiveSnapshot(snapshot);
+        if (windowVisible)
+        {
+            _mainWindow!.ApplyLiveSnapshot(snapshot);
+        }
 
         _saveCountdownSeconds--;
         if (_saveCountdownSeconds <= 0)
         {
             _saveCountdownSeconds = 30;
-            var fileToSave = _aggregator.CreateTodaySnapshotForSave();
-            Task.Run(() => _storage.SaveDaily(fileToSave));
+            // 仅当距上次保存后有新流量变化时才落盘，避免电脑空闲时反复写入 SSD
+            if (_aggregator.IsDirty)
+            {
+                var fileToSave = _aggregator.CreateTodaySnapshotForSave();
+                Task.Run(() => _storage.SaveDaily(fileToSave));
+            }
         }
     }
 
     private void ToggleMainWindow()
     {
-        if (_mainWindow == null)
-            return;
-
-        if (_mainWindow.IsVisible && _mainWindow.WindowState != WindowState.Minimized)
+        if (_mainWindow != null && _mainWindow.IsVisible && _mainWindow.WindowState != WindowState.Minimized)
         {
             _mainWindow.Hide();
+            return;
         }
-        else
+
+        ShowMainWindow();
+    }
+
+    private void ShowMainWindow()
+    {
+        var win = GetOrCreateMainWindow();
+        if (_aggregator != null && _settings != null)
         {
-            _mainWindow.ShowAndActivate();
+            // 展开窗口前立即拉取一份完整列表快照（不扰动 1 秒采样周期），确保首帧数据完整无延迟
+            var snapshot = _aggregator.GetDisplaySnapshot(_settings);
+            win.ApplyLiveSnapshot(snapshot);
+        }
+
+        win.ShowAndActivate();
+    }
+
+    private void OpenSettingsDialog()
+    {
+        if (_settings == null || _storage == null || _iconService == null)
+            return;
+
+        var owner = _mainWindow is { IsVisible: true } ? _mainWindow : null;
+        var dlg = new AlertSettingsWindow(_settings, _iconService.AppWindowIcon)
+        {
+            Owner = owner
+        };
+
+        if (dlg.ShowDialog() == true)
+        {
+            _monitor?.SetIgnoreLoopback(_settings.IgnoreLoopback);
+            _storage.SaveSettings(_settings);
+            _mainWindow?.SetFooterHint("设置已保存并立即生效");
+        }
+    }
+
+    private void HandleAutoStartToggle(bool enable)
+    {
+        var (success, message) = AutoStartService.SetAutoStart(enable);
+        bool actualState = AutoStartService.IsAutoStartEnabled();
+        _autoStartEnabled = actualState;
+        _trayManager?.SyncAutoStartChecked(actualState);
+        _mainWindow?.SyncAutoStartUi(actualState);
+        _mainWindow?.SetFooterHint(message);
+
+        if (!success)
+        {
+            if (_mainWindow is { IsVisible: true })
+            {
+                System.Windows.MessageBox.Show(_mainWindow, message, "开机自启设置", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else
+            {
+                _trayManager?.ShowAlertBalloon("开机自启设置", message, isWarning: true);
+            }
         }
     }
 
@@ -169,7 +259,8 @@ public partial class App : System.Windows.Application
         _tickTimer?.Stop();
         if (_aggregator != null && _storage != null)
         {
-            _storage.SaveDaily(_aggregator.CreateTodaySnapshotForSave());
+            if (_aggregator.IsDirty)
+                _storage.SaveDaily(_aggregator.CreateTodaySnapshotForSave());
             if (_settings != null)
                 _storage.SaveSettings(_settings);
         }
@@ -192,7 +283,7 @@ public partial class App : System.Windows.Application
             StartSingleInstanceListener();
             _monitor?.Start();
             _tickTimer?.Start();
-            _mainWindow?.UpdateMonitorBanner();
+            _mainWindow?.UpdateMonitorBanner(force: true);
         }
     }
 
@@ -224,18 +315,38 @@ public partial class App : System.Windows.Application
     {
         _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
         _activateListenerCts = new CancellationTokenSource();
-        var token = _activateListenerCts.Token;
+        var activateEvent = _activateEvent;
+        var cancelWaitHandle = _activateListenerCts.Token.WaitHandle;
 
-        Task.Run(() =>
+        // 零轮询阻塞等待：仅在被新实例唤醒或应用退出时触发，平时 0% CPU 唤醒
+        var listenerThread = new Thread(() =>
         {
-            while (!token.IsCancellationRequested)
+            var handles = new WaitHandle[] { activateEvent, cancelWaitHandle };
+            try
             {
-                if (_activateEvent.WaitOne(500))
+                while (true)
                 {
-                    Dispatcher.BeginInvoke(new Action(() => _mainWindow?.ShowAndActivate()));
+                    int signaled = WaitHandle.WaitAny(handles);
+                    if (signaled == 0)
+                    {
+                        Dispatcher.BeginInvoke(new Action(ShowMainWindow));
+                    }
+                    else
+                    {
+                        break;
+                    }
                 }
             }
-        }, token);
+            catch (ObjectDisposedException)
+            {
+                // 退出清理期间正常结束
+            }
+        })
+        {
+            Name = "NetFlowLite-SingleInstance-Wait",
+            IsBackground = true
+        };
+        listenerThread.Start();
     }
 
     private void ShutdownGracefully()
@@ -259,7 +370,8 @@ public partial class App : System.Windows.Application
 
         if (_aggregator != null && _storage != null)
         {
-            _storage.SaveDaily(_aggregator.CreateTodaySnapshotForSave());
+            if (_aggregator.IsDirty)
+                _storage.SaveDaily(_aggregator.CreateTodaySnapshotForSave());
             if (_settings != null)
                 _storage.SaveSettings(_settings);
         }

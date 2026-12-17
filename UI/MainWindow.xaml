@@ -632,7 +632,6 @@
                             </StackPanel>
                         </Button>
                         <Button Height="32"
-                                Margin="0,0,8,0"
                                 Style="{StaticResource DarkButtonStyle}"
                                 Click="OnOpenSettingsClick">
                             <StackPanel Orientation="Horizontal">
@@ -642,12 +641,6 @@
                                       VerticalAlignment="Center" Margin="0,0,6,0"/>
                                 <TextBlock Text="告警设置" VerticalAlignment="Center"/>
                             </StackPanel>
-                        </Button>
-                        <Button x:Name="BtnResetToday"
-                                Height="32"
-                                Style="{StaticResource DangerGhostButtonStyle}"
-                                Click="OnResetTodayClick">
-                            <TextBlock Text="清空今日" VerticalAlignment="Center"/>
                         </Button>
                     </StackPanel>
                 </Grid>

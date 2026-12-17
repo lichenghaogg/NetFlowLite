@@ -23,6 +23,9 @@ public sealed class StorageService
         DateTimeFormat = new DateTimeFormat("yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", CultureInfo.InvariantCulture)
     };
 
+    private static readonly DataContractJsonSerializer SettingsSerializer = new(typeof(AppSettings), JsonSettings);
+    private static readonly DataContractJsonSerializer DailyFileSerializer = new(typeof(DailyTrafficFile), JsonSettings);
+
     private static readonly char[] CsvSpecialChars = { ',', '"', '\n', '\r' };
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -54,7 +57,7 @@ public sealed class StorageService
             if (File.Exists(_settingsPath))
             {
                 string json = File.ReadAllText(_settingsPath, Encoding.UTF8);
-                var settings = DeserializeJson<AppSettings>(json);
+                var settings = DeserializeJson<AppSettings>(json, SettingsSerializer);
                 if (settings != null)
                     return settings;
             }
@@ -71,7 +74,7 @@ public sealed class StorageService
     {
         try
         {
-            string json = SerializeJson(settings);
+            string json = SerializeJson(settings, SettingsSerializer);
             WriteFileAtomic(_settingsPath, json);
         }
         catch
@@ -89,7 +92,7 @@ public sealed class StorageService
         try
         {
             string json = File.ReadAllText(path, Encoding.UTF8);
-            var file = DeserializeJson<DailyTrafficFile>(json);
+            var file = DeserializeJson<DailyTrafficFile>(json, DailyFileSerializer);
             if (file != null)
             {
                 var normalized = new Dictionary<string, DailyAppEntry>(StringComparer.OrdinalIgnoreCase);
@@ -119,7 +122,7 @@ public sealed class StorageService
         try
         {
             string path = GetDailyPath(file.Date);
-            string json = SerializeJson(file);
+            string json = SerializeJson(file, DailyFileSerializer);
             WriteFileAtomic(path, json);
         }
         catch
@@ -210,9 +213,8 @@ public sealed class StorageService
 
     private string GetDailyPath(string date) => Path.Combine(_dataDir, $"{date}.json");
 
-    private static string SerializeJson<T>(T value)
+    private static string SerializeJson<T>(T value, DataContractJsonSerializer serializer)
     {
-        var serializer = new DataContractJsonSerializer(typeof(T), JsonSettings);
         using var stream = new MemoryStream();
         using (var writer = JsonReaderWriterFactory.CreateJsonWriter(stream, Encoding.UTF8, ownsStream: false, indent: true, indentChars: "  "))
         {
@@ -223,9 +225,8 @@ public sealed class StorageService
         return Encoding.UTF8.GetString(stream.ToArray());
     }
 
-    private static T? DeserializeJson<T>(string json) where T : class
+    private static T? DeserializeJson<T>(string json, DataContractJsonSerializer serializer) where T : class
     {
-        var serializer = new DataContractJsonSerializer(typeof(T), JsonSettings);
         byte[] bytes = Encoding.UTF8.GetBytes(json);
         using var stream = new MemoryStream(bytes);
         return serializer.ReadObject(stream) as T;
