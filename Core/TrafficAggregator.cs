@@ -184,7 +184,7 @@ public sealed class TrafficAggregator
 
         lock (_sync)
         {
-            // 检测跨午夜：先保存昨天数据，再清空今日累计
+            // 检测跨午夜：先保存昨天数据，再清空今日累计并重置当前会话内各 PID 的当日计数值
             if (!string.Equals(_currentDate, todayDate, StringComparison.Ordinal))
             {
                 rolledDate = _currentDate;
@@ -192,6 +192,11 @@ public sealed class TrafficAggregator
                 _currentDate = todayDate;
                 _todayApps.Clear();
                 _alertTrackers.Clear();
+                foreach (var c in _pidCounters.Values)
+                {
+                    c.SessionUpload = 0;
+                    c.SessionDownload = 0;
+                }
                 _isDirty = false;
             }
 
@@ -314,8 +319,8 @@ public sealed class TrafficAggregator
             List<TrafficDisplayItem>? mergedItems = includeItemList && settings.MergeSameAppProcesses
                 ? new List<TrafficDisplayItem>(_todayApps.Count)
                 : null;
-            HashSet<string>? activeAppKeysInPidMode = perPidItems != null
-                ? new HashSet<string>(perPidItems.Select(x => x.AppKey), StringComparer.OrdinalIgnoreCase)
+            Dictionary<string, (long Up, long Down)>? sessionTotalsByApp = perPidItems != null
+                ? BuildSessionTotalsByApp(perPidItems)
                 : null;
 
             bool checkAlerts = settings.EnableAlerts;
@@ -350,25 +355,29 @@ public sealed class TrafficAggregator
                         PeriodDownloadBytes = daily.DownloadBytes
                     });
                 }
-                else if (perPidItems != null &&
-                         activeAppKeysInPidMode != null &&
-                         !activeAppKeysInPidMode.Contains(daily.AppKey) &&
-                         daily.TotalBytes > 0)
+                else if (perPidItems != null && sessionTotalsByApp != null)
                 {
-                    perPidItems.Add(new TrafficDisplayItem
+                    // 补齐同软件今日更早的历史累计（重启前或已退出子进程），确保列表总和与顶部今日累计 100% 一致
+                    bool hasActivePid = sessionTotalsByApp.TryGetValue(daily.AppKey, out var sessionSum);
+                    long residualUp = Math.Max(0, daily.UploadBytes - sessionSum.Up);
+                    long residualDown = Math.Max(0, daily.DownloadBytes - sessionSum.Down);
+                    if (residualUp > 0 || residualDown > 0)
                     {
-                        RowKey = $"exited:{daily.AppKey}",
-                        AppKey = daily.AppKey,
-                        Pid = null,
-                        PidLabel = "已退出",
-                        ProcessName = daily.ProcessName,
-                        DisplayName = daily.DisplayName,
-                        ExecutablePath = daily.ExecutablePath,
-                        UploadSpeedBps = 0,
-                        DownloadSpeedBps = 0,
-                        PeriodUploadBytes = daily.UploadBytes,
-                        PeriodDownloadBytes = daily.DownloadBytes
-                    });
+                        perPidItems.Add(new TrafficDisplayItem
+                        {
+                            RowKey = hasActivePid ? $"earlier:{daily.AppKey}" : $"exited:{daily.AppKey}",
+                            AppKey = daily.AppKey,
+                            Pid = null,
+                            PidLabel = hasActivePid ? "更早累计" : "已退出",
+                            ProcessName = daily.ProcessName,
+                            DisplayName = daily.DisplayName,
+                            ExecutablePath = daily.ExecutablePath,
+                            UploadSpeedBps = 0,
+                            DownloadSpeedBps = 0,
+                            PeriodUploadBytes = residualUp,
+                            PeriodDownloadBytes = residualDown
+                        });
+                    }
                 }
             }
 
@@ -571,8 +580,8 @@ public sealed class TrafficAggregator
             }
 
             var mergedItems = settings.MergeSameAppProcesses ? new List<TrafficDisplayItem>(_todayApps.Count) : null;
-            var activeAppKeysInPidMode = perPidItems != null
-                ? new HashSet<string>(perPidItems.Select(x => x.AppKey), StringComparer.OrdinalIgnoreCase)
+            Dictionary<string, (long Up, long Down)>? sessionTotalsByApp = perPidItems != null
+                ? BuildSessionTotalsByApp(perPidItems)
                 : null;
 
             foreach (var daily in _todayApps.Values)
@@ -598,25 +607,28 @@ public sealed class TrafficAggregator
                         PeriodDownloadBytes = daily.DownloadBytes
                     });
                 }
-                else if (perPidItems != null &&
-                         activeAppKeysInPidMode != null &&
-                         !activeAppKeysInPidMode.Contains(daily.AppKey) &&
-                         daily.TotalBytes > 0)
+                else if (perPidItems != null && sessionTotalsByApp != null)
                 {
-                    perPidItems.Add(new TrafficDisplayItem
+                    bool hasActivePid = sessionTotalsByApp.TryGetValue(daily.AppKey, out var sessionSum);
+                    long residualUp = Math.Max(0, daily.UploadBytes - sessionSum.Up);
+                    long residualDown = Math.Max(0, daily.DownloadBytes - sessionSum.Down);
+                    if (residualUp > 0 || residualDown > 0)
                     {
-                        RowKey = $"exited:{daily.AppKey}",
-                        AppKey = daily.AppKey,
-                        Pid = null,
-                        PidLabel = "已退出",
-                        ProcessName = daily.ProcessName,
-                        DisplayName = daily.DisplayName,
-                        ExecutablePath = daily.ExecutablePath,
-                        UploadSpeedBps = 0,
-                        DownloadSpeedBps = 0,
-                        PeriodUploadBytes = daily.UploadBytes,
-                        PeriodDownloadBytes = daily.DownloadBytes
-                    });
+                        perPidItems.Add(new TrafficDisplayItem
+                        {
+                            RowKey = hasActivePid ? $"earlier:{daily.AppKey}" : $"exited:{daily.AppKey}",
+                            AppKey = daily.AppKey,
+                            Pid = null,
+                            PidLabel = hasActivePid ? "更早累计" : "已退出",
+                            ProcessName = daily.ProcessName,
+                            DisplayName = daily.DisplayName,
+                            ExecutablePath = daily.ExecutablePath,
+                            UploadSpeedBps = 0,
+                            DownloadSpeedBps = 0,
+                            PeriodUploadBytes = residualUp,
+                            PeriodDownloadBytes = residualDown
+                        });
+                    }
                 }
             }
 
@@ -643,6 +655,20 @@ public sealed class TrafficAggregator
             _isDirty = false;
             return BuildDailyFileUnlocked(_currentDate);
         }
+    }
+
+    private static Dictionary<string, (long Up, long Down)> BuildSessionTotalsByApp(List<TrafficDisplayItem> perPidItems)
+    {
+        var totals = new Dictionary<string, (long Up, long Down)>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < perPidItems.Count; i++)
+        {
+            var item = perPidItems[i];
+            if (totals.TryGetValue(item.AppKey, out var cur))
+                totals[item.AppKey] = (cur.Up + item.PeriodUploadBytes, cur.Down + item.PeriodDownloadBytes);
+            else
+                totals[item.AppKey] = (item.PeriodUploadBytes, item.PeriodDownloadBytes);
+        }
+        return totals;
     }
 
     private DailyTrafficFile BuildDailyFileUnlocked(string date)
