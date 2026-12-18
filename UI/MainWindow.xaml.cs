@@ -286,6 +286,18 @@ public enum DateRangeKind
     SingleDay
 }
 
+/// <summary>
+/// 主窗口被延迟销毁前保留的轻量界面状态，便于下次重新创建窗口时无缝恢复布局与排序。
+/// </summary>
+public sealed record MainWindowViewState(
+    double Left,
+    double Top,
+    double Width,
+    double Height,
+    bool WasMaximized,
+    string SortColumn,
+    bool SortDescending);
+
 public partial class MainWindow : Window
 {
     private const int CalendarPoolSize = 42;
@@ -420,8 +432,10 @@ public partial class MainWindow : Window
 
     private string _sortColumn = "Default";
     private bool _sortDescending = true;
+    private bool _isClosed;
 
     public bool AllowRealClose { get; set; }
+    public bool HasActiveDialog { get; private set; }
 
     public event Action<bool>? AutoStartToggled;
     public event Action? OpenSettingsRequested;
@@ -436,7 +450,8 @@ public partial class MainWindow : Window
         TrafficAggregator aggregator,
         EtwNetworkMonitor monitor,
         IconService iconService,
-        bool initialAutoStartEnabled)
+        bool initialAutoStartEnabled,
+        MainWindowViewState? initialViewState = null)
     {
         InitializeComponent();
 
@@ -445,6 +460,11 @@ public partial class MainWindow : Window
         _aggregator = aggregator;
         _monitor = monitor;
         _iconService = iconService;
+
+        if (initialViewState != null)
+        {
+            ApplyViewState(initialViewState);
+        }
 
         Icon = _iconService.AppWindowIcon;
         LstTraffic.ItemsSource = _rows;
@@ -505,10 +525,67 @@ public partial class MainWindow : Window
         }
     }
 
+    public MainWindowViewState CaptureViewState()
+    {
+        bool maximized = WindowState == WindowState.Maximized;
+        Rect bounds = maximized && !RestoreBounds.IsEmpty
+            ? RestoreBounds
+            : new Rect(Left, Top, Width, Height);
+
+        return new MainWindowViewState(
+            bounds.Left,
+            bounds.Top,
+            bounds.Width,
+            bounds.Height,
+            maximized,
+            _sortColumn,
+            _sortDescending);
+    }
+
+    private void ApplyViewState(MainWindowViewState state)
+    {
+        _sortColumn = string.IsNullOrEmpty(state.SortColumn) ? "Default" : state.SortColumn;
+        _sortDescending = state.SortDescending;
+
+        if (!double.IsNaN(state.Width) && !double.IsInfinity(state.Width) && state.Width >= MinWidth)
+            Width = state.Width;
+        if (!double.IsNaN(state.Height) && !double.IsInfinity(state.Height) && state.Height >= MinHeight)
+            Height = state.Height;
+
+        if (!double.IsNaN(state.Left) && !double.IsInfinity(state.Left) &&
+            !double.IsNaN(state.Top) && !double.IsInfinity(state.Top))
+        {
+            double vLeft = SystemParameters.VirtualScreenLeft;
+            double vTop = SystemParameters.VirtualScreenTop;
+            double vRight = vLeft + SystemParameters.VirtualScreenWidth;
+            double vBottom = vTop + SystemParameters.VirtualScreenHeight;
+
+            // 仅当原窗口至少部分仍在当前虚拟桌面可视范围内时恢复坐标（防多屏拔出后落到屏外）
+            if (state.Left + Width > vLeft + 40 && state.Left < vRight - 40 &&
+                state.Top + 40 > vTop && state.Top < vBottom - 40)
+            {
+                WindowStartupLocation = WindowStartupLocation.Manual;
+                Left = state.Left;
+                Top = state.Top;
+            }
+        }
+
+        if (state.WasMaximized)
+        {
+            WindowState = WindowState.Maximized;
+        }
+    }
+
     private void OnIconLoadedFromBackground(string executablePath, ImageSource icon)
     {
+        if (_isClosed)
+            return;
+
         Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
         {
+            if (_isClosed)
+                return;
+
             for (int i = 0; i < _rows.Count; i++)
             {
                 var row = _rows[i];
@@ -589,7 +666,7 @@ public partial class MainWindow : Window
                 var dates = t.Result;
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (version != _calendarLoadVersion)
+                    if (_isClosed || version != _calendarLoadVersion)
                         return;
 
                     _datesWithData = dates;
@@ -939,22 +1016,30 @@ public partial class MainWindow : Window
             FileName = $"NetFlowLite_{fileSuffix}.csv"
         };
 
-        if (dialog.ShowDialog(IsVisible ? this : null) == true)
+        HasActiveDialog = true;
+        try
         {
-            try
+            if (dialog.ShowDialog(IsVisible ? this : null) == true)
             {
-                _storage.ExportCsv(dialog.FileName, periodLabel, items, IsViewingToday);
-                TxtFooterHint.Text = $"已导出至 {Path.GetFileName(dialog.FileName)}";
+                try
+                {
+                    _storage.ExportCsv(dialog.FileName, periodLabel, items, IsViewingToday);
+                    TxtFooterHint.Text = $"已导出至 {Path.GetFileName(dialog.FileName)}";
+                }
+                catch (Exception ex)
+                {
+                    System.Windows.MessageBox.Show(
+                        this,
+                        $"导出 CSV 失败：{ex.Message}",
+                        "导出失败",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Error);
+                }
             }
-            catch (Exception ex)
-            {
-                System.Windows.MessageBox.Show(
-                    this,
-                    $"导出 CSV 失败：{ex.Message}",
-                    "导出失败",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-            }
+        }
+        finally
+        {
+            HasActiveDialog = false;
         }
     }
 
@@ -1119,7 +1204,7 @@ public partial class MainWindow : Window
             var (items, totalUp, totalDown, daysWithData) = t.Result;
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (version != _periodLoadVersion || IsViewingToday)
+                if (_isClosed || version != _periodLoadVersion || IsViewingToday)
                     return;
 
                 _cachedPeriodItems = items;
@@ -1494,8 +1579,41 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _isClosed = true;
+        Interlocked.Increment(ref _periodLoadVersion);
+        Interlocked.Increment(ref _calendarLoadVersion);
+
         _searchDebounceTimer.Stop();
         _iconService.IconLoaded -= OnIconLoadedFromBackground;
+
+        // 主动断开绑定与集合引用，确保延迟销毁后视觉树、行 ViewModel 与历史快照能被 GC 立即回收
+        PopupDatePicker.IsOpen = false;
+        LstTraffic.ItemsSource = null;
+        _rows.Clear();
+        _rowMap.Clear();
+        _targetKeysBuffer.Clear();
+        _filteredBuffer.Clear();
+        _cachedPeriodItems.Clear();
+        _datesWithData.Clear();
+        _latestSnapshot = null;
+        ClearSparklines();
+
+        if (_calendarButtonsInitialized)
+        {
+            for (int i = 0; i < CalendarPoolSize; i++)
+            {
+                var btn = _calendarButtons[i];
+                if (btn != null)
+                {
+                    btn.Click -= OnCalendarDayButtonClick;
+                    _calendarButtons[i] = null!;
+                }
+            }
+            CalendarDaysGrid.Children.Clear();
+            _calendarButtonsInitialized = false;
+        }
+
+        Icon = null;
         base.OnClosed(e);
     }
 

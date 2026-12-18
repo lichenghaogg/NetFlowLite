@@ -39,6 +39,11 @@ public sealed class IconService
         AppWindowIcon = CreateAppWindowIcon();
     }
 
+    public void ClearCache()
+    {
+        _cache.Clear();
+    }
+
     public ImageSource GetIcon(string? executablePath)
     {
         if (string.IsNullOrWhiteSpace(executablePath))

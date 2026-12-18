@@ -60,6 +60,11 @@ public sealed class StorageService
         Directory.CreateDirectory(_dataDir);
     }
 
+    public void ClearPastCache()
+    {
+        _pastDailyCache.Clear();
+    }
+
     public AppSettings LoadSettings()
     {
         try

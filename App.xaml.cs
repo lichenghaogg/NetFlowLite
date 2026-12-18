@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
 using NetFlowLite.Core;
@@ -12,6 +14,17 @@ public partial class App : System.Windows.Application
 {
     private const string SingleInstanceMutexName = "Local\\NetFlowLite_SingleInstance_Mutex_v1";
     private const string ActivateEventName = "Local\\NetFlowLite_Activate_Event_v1";
+    private static readonly TimeSpan HiddenWindowDisposeDelay = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan PostDisposeMemoryTrimDelay = TimeSpan.FromMilliseconds(350);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSize(
+        IntPtr hProcess,
+        IntPtr dwMinimumWorkingSetSize,
+        IntPtr dwMaximumWorkingSetSize);
 
     private Mutex? _instanceMutex;
     private EventWaitHandle? _activateEvent;
@@ -25,16 +38,28 @@ public partial class App : System.Windows.Application
     private IconService? _iconService;
     private TrayIconManager? _trayManager;
     private MainWindow? _mainWindow;
+    private MainWindowViewState? _savedMainWindowState;
+    private DispatcherTimer? _windowDisposeTimer;
+    private DispatcherTimer? _memoryTrimTimer;
 
     private System.Threading.Timer? _tickTimer;
     private int _tickInProgress;
     private int _uiDispatchScheduled;
     private int _autoStartBusy;
+    private int _activeModalDialogCount;
     private LiveTrafficSnapshot? _pendingUiSnapshot;
     private int _saveCountdownSeconds = 30;
     private volatile bool _isMainWindowActive;
     private bool _autoStartEnabled;
     private volatile bool _isShuttingDown;
+
+    public App()
+    {
+        AppDomain.CurrentDomain.UnhandledException += (_, exArgs) =>
+            WriteCrashLog("AppDomain", exArgs.ExceptionObject as Exception);
+        DispatcherUnhandledException += (_, exArgs) =>
+            WriteCrashLog("Dispatcher", exArgs.Exception);
+    }
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -64,12 +89,11 @@ public partial class App : System.Windows.Application
 
         StartSingleInstanceListener();
 
-        // 初始化轻量核心服务（零进程外调用、秒级冷启动）
+        // 初始化轻量核心服务（零进程外调用、秒级冷启动；IconService 延迟到首次建窗时按需创建以减少静默启动内存）
         _storage = new StorageService();
         _settings = _storage.LoadSettings();
         _processCache = new ProcessInfoCache();
         _aggregator = new TrafficAggregator(_processCache);
-        _iconService = new IconService();
 
         // 恢复今日历史累计流量
         var todayData = _storage.LoadDaily(_aggregator.CurrentDate);
@@ -92,7 +116,7 @@ public partial class App : System.Windows.Application
         _trayManager = new TrayIconManager();
         _trayManager.ToggleMainWindowRequested += ToggleMainWindow;
         _trayManager.OpenSettingsRequested += OpenSettingsDialog;
-        _trayManager.ExportCsvRequested += () => GetOrCreateMainWindow().ExportCurrentViewCsv();
+        _trayManager.ExportCsvRequested += HandleTrayExportCsv;
         _trayManager.AutoStartToggled += HandleAutoStartToggle;
         _trayManager.OpenDataFolderRequested += () =>
         {
@@ -122,6 +146,19 @@ public partial class App : System.Windows.Application
             }
         });
 
+        // 初始化主窗口隐藏后延迟销毁定时器与销毁后工作集修剪定时器
+        _windowDisposeTimer = new DispatcherTimer
+        {
+            Interval = HiddenWindowDisposeDelay
+        };
+        _windowDisposeTimer.Tick += OnHiddenWindowDisposeTick;
+
+        _memoryTrimTimer = new DispatcherTimer
+        {
+            Interval = PostDisposeMemoryTrimDelay
+        };
+        _memoryTrimTimer.Tick += OnPostDisposeMemoryTrimTick;
+
         // 监听系统关机/注销，确保退出前保存当日统计
         SessionEnding += (_, _) => PersistAndCleanup();
 
@@ -138,8 +175,15 @@ public partial class App : System.Windows.Application
         _tickTimer = new System.Threading.Timer(OnBackgroundTick, null, 250, 1000);
     }
 
+    private IconService GetOrCreateIconService()
+    {
+        return _iconService ??= new IconService();
+    }
+
     private MainWindow GetOrCreateMainWindow()
     {
+        CancelHiddenWindowDispose();
+
         if (_mainWindow != null)
             return _mainWindow;
 
@@ -148,27 +192,158 @@ public partial class App : System.Windows.Application
             _storage!,
             _aggregator!,
             _monitor!,
-            _iconService!,
-            _autoStartEnabled);
+            GetOrCreateIconService(),
+            _autoStartEnabled,
+            _savedMainWindowState);
         win.AutoStartToggled += HandleAutoStartToggle;
         win.OpenSettingsRequested += OpenSettingsDialog;
         win.RestartAsAdminRequested += HandleRestartAsAdmin;
-        win.IsVisibleChanged += (_, _) => UpdateMainWindowActiveFlag(win);
-        win.StateChanged += (_, _) =>
-        {
-            bool wasActive = _isMainWindowActive;
-            UpdateMainWindowActiveFlag(win);
-            // 从最小化恢复时立即补刷一次完整列表快照，确保无 1 秒等待感
-            if (!wasActive && _isMainWindowActive && _aggregator != null && _settings != null)
-            {
-                win.ApplyLiveSnapshot(_aggregator.GetDisplaySnapshot(_settings));
-            }
-        };
-        win.Closed += (_, _) => _isMainWindowActive = false;
+        win.IsVisibleChanged += OnMainWindowIsVisibleChanged;
+        win.StateChanged += OnMainWindowStateChanged;
+        win.Closed += OnMainWindowClosed;
 
         _mainWindow = win;
         UpdateMainWindowActiveFlag(win);
         return _mainWindow;
+    }
+
+    private void OnMainWindowIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (sender is not MainWindow win || !ReferenceEquals(win, _mainWindow))
+            return;
+
+        UpdateMainWindowActiveFlag(win);
+
+        if (win.IsVisible)
+        {
+            CancelHiddenWindowDispose();
+        }
+        else if (!_isShuttingDown)
+        {
+            ScheduleHiddenWindowDispose();
+        }
+    }
+
+    private void OnMainWindowStateChanged(object? sender, EventArgs e)
+    {
+        if (sender is not MainWindow win || !ReferenceEquals(win, _mainWindow))
+            return;
+
+        bool wasActive = _isMainWindowActive;
+        UpdateMainWindowActiveFlag(win);
+        // 从最小化恢复时立即补刷一次完整列表快照，确保无 1 秒等待感
+        if (!wasActive && _isMainWindowActive && _aggregator != null && _settings != null)
+        {
+            win.ApplyLiveSnapshot(_aggregator.GetDisplaySnapshot(_settings));
+        }
+    }
+
+    private void OnMainWindowClosed(object? sender, EventArgs e)
+    {
+        if (sender is MainWindow win && ReferenceEquals(win, _mainWindow))
+        {
+            DetachMainWindowHandlers(win);
+            _mainWindow = null;
+            _isMainWindowActive = false;
+        }
+    }
+
+    private void DetachMainWindowHandlers(MainWindow win)
+    {
+        win.AutoStartToggled -= HandleAutoStartToggle;
+        win.OpenSettingsRequested -= OpenSettingsDialog;
+        win.RestartAsAdminRequested -= HandleRestartAsAdmin;
+        win.IsVisibleChanged -= OnMainWindowIsVisibleChanged;
+        win.StateChanged -= OnMainWindowStateChanged;
+        win.Closed -= OnMainWindowClosed;
+    }
+
+    private void ScheduleHiddenWindowDispose()
+    {
+        if (_isShuttingDown || _windowDisposeTimer == null)
+            return;
+
+        _memoryTrimTimer?.Stop();
+        _windowDisposeTimer.Stop();
+        _windowDisposeTimer.Start();
+    }
+
+    private void CancelHiddenWindowDispose()
+    {
+        _windowDisposeTimer?.Stop();
+        _memoryTrimTimer?.Stop();
+    }
+
+    private void OnHiddenWindowDisposeTick(object? sender, EventArgs e)
+    {
+        _windowDisposeTimer?.Stop();
+
+        if (_isShuttingDown)
+            return;
+
+        var win = _mainWindow;
+        if (win == null || win.IsVisible)
+            return;
+
+        // 若当前存在关联模态对话框（如设置窗或 CSV 导出对话框），延后一个周期再检查
+        if (_activeModalDialogCount > 0 || win.HasActiveDialog || win.OwnedWindows.Count > 0)
+        {
+            _windowDisposeTimer?.Start();
+            return;
+        }
+
+        DisposeHiddenMainWindow(win);
+    }
+
+    private void DisposeHiddenMainWindow(MainWindow win)
+    {
+        try
+        {
+            _savedMainWindowState = win.CaptureViewState();
+        }
+        catch
+        {
+            // 忽略窗口状态读取异常
+        }
+
+        DetachMainWindowHandlers(win);
+        _mainWindow = null;
+        _isMainWindowActive = false;
+        Volatile.Write(ref _pendingUiSnapshot, null);
+
+        win.AllowRealClose = true;
+        win.Close();
+
+        // 同步释放图标与历史日期内存缓存，窗口再次打开时按需异步重载
+        _iconService?.ClearCache();
+        _storage?.ClearPastCache();
+
+        // 等待 WPF 完成本帧 HwndSource / 视觉树清理后再执行 GC 与工作集修剪
+        if (_memoryTrimTimer != null && !_isShuttingDown)
+        {
+            _memoryTrimTimer.Stop();
+            _memoryTrimTimer.Start();
+        }
+    }
+
+    private void OnPostDisposeMemoryTrimTick(object? sender, EventArgs e)
+    {
+        _memoryTrimTimer?.Stop();
+
+        if (_isShuttingDown || _mainWindow != null || _activeModalDialogCount > 0)
+            return;
+
+        try
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            SetProcessWorkingSetSize(GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1));
+        }
+        catch
+        {
+            // 忽略内存修剪异常
+        }
     }
 
     private void UpdateMainWindowActiveFlag(MainWindow win)
@@ -250,6 +425,7 @@ public partial class App : System.Windows.Application
 
     private void ShowMainWindow()
     {
+        CancelHiddenWindowDispose();
         var win = GetOrCreateMainWindow();
         if (_aggregator != null && _settings != null)
         {
@@ -262,24 +438,88 @@ public partial class App : System.Windows.Application
         UpdateMainWindowActiveFlag(win);
     }
 
+    private void HandleTrayExportCsv()
+    {
+        if (_mainWindow != null)
+        {
+            _mainWindow.ExportCurrentViewCsv();
+            return;
+        }
+
+        if (_aggregator == null || _settings == null || _storage == null)
+            return;
+
+        // 主窗口未创建或已延迟销毁时，直接基于聚合器导出今日快照，无需为此重建 WPF 主窗口
+        var snapshot = _aggregator.GetDisplaySnapshot(_settings);
+        var items = new List<TrafficDisplayItem>(snapshot.Items.Count);
+        for (int i = 0; i < snapshot.Items.Count; i++)
+        {
+            var item = snapshot.Items[i];
+            if (_settings.HideZeroTraffic && item.TotalSpeedBps <= 0 && item.PeriodTotalBytes <= 0)
+                continue;
+            items.Add(item);
+        }
+        items.Sort((a, b) =>
+        {
+            int c = b.TotalSpeedBps.CompareTo(a.TotalSpeedBps);
+            return c != 0 ? c : b.PeriodTotalBytes.CompareTo(a.PeriodTotalBytes);
+        });
+
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出流量统计为 CSV",
+            Filter = "CSV 表格文件 (*.csv)|*.csv",
+            FileName = $"NetFlowLite_{snapshot.CurrentDate}.csv"
+        };
+
+        _activeModalDialogCount++;
+        try
+        {
+            if (dialog.ShowDialog() == true)
+            {
+                try
+                {
+                    _storage.ExportCsv(dialog.FileName, snapshot.CurrentDate, items, isLiveView: true);
+                    _trayManager?.ShowAlertBalloon("导出成功", $"已导出今日统计至 {Path.GetFileName(dialog.FileName)}", isWarning: false);
+                }
+                catch (Exception ex)
+                {
+                    _trayManager?.ShowAlertBalloon("导出失败", ex.Message, isWarning: true);
+                }
+            }
+        }
+        finally
+        {
+            _activeModalDialogCount--;
+        }
+    }
+
     private void OpenSettingsDialog()
     {
-        if (_settings == null || _storage == null || _iconService == null)
+        if (_settings == null || _storage == null)
             return;
 
         var owner = _mainWindow is { IsVisible: true } ? _mainWindow : null;
-        var dlg = new AlertSettingsWindow(_settings, _iconService.AppWindowIcon)
+        var dlg = new AlertSettingsWindow(_settings, GetOrCreateIconService().AppWindowIcon)
         {
             Owner = owner
         };
 
-        if (dlg.ShowDialog() == true)
+        _activeModalDialogCount++;
+        try
         {
-            _monitor?.SetIgnoreLoopback(_settings.IgnoreLoopback);
-            var storage = _storage;
-            var settings = _settings;
-            Task.Run(() => storage.SaveSettings(settings));
-            _mainWindow?.SetFooterHint("设置已保存并立即生效");
+            if (dlg.ShowDialog() == true)
+            {
+                _monitor?.SetIgnoreLoopback(_settings.IgnoreLoopback);
+                var storage = _storage;
+                var settings = _settings;
+                Task.Run(() => storage.SaveSettings(settings));
+                _mainWindow?.SetFooterHint("设置已保存并立即生效");
+            }
+        }
+        finally
+        {
+            _activeModalDialogCount--;
         }
     }
 
@@ -438,6 +678,9 @@ public partial class App : System.Windows.Application
             return;
         _isShuttingDown = true;
 
+        _windowDisposeTimer?.Stop();
+        _memoryTrimTimer?.Stop();
+
         _tickTimer?.Dispose();
         _tickTimer = null;
 
@@ -458,5 +701,21 @@ public partial class App : System.Windows.Application
     {
         PersistAndCleanup();
         base.OnExit(e);
+    }
+
+    private static void WriteCrashLog(string source, Exception? ex)
+    {
+        if (ex == null)
+            return;
+
+        try
+        {
+            string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "NetFlowLite_crash.log");
+            File.WriteAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{source}]\r\n{ex}\r\n");
+        }
+        catch
+        {
+            // 忽略写日志异常
+        }
     }
 }
