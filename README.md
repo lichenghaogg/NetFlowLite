@@ -1,10 +1,10 @@
 # NetFlowLite — 极简 Windows 软件流量监控器
 
-`NetFlowLite` 是一款面向 Windows 10 (1903+) / Windows 11 (x64) 的极简软件上行/下行流量监控工具。无需安装 .NET 8、无需安装任何第三方网卡驱动（无需 Npcap/WinPcap）、零外部 NuGet 依赖，基于系统原生自带的 **.NET Framework 4.8** 与 Windows 内核 **ETW（Event Tracing for Windows）**，编译产出仅约 **130 KB** 单文件，拷贝到任意现代 Windows 电脑即可直接运行。
+`NetFlowLite` 是一款面向 Windows 10 (1903+) / Windows 11 (x64) 的极简软件上行/下行流量监控工具。无需安装 .NET 8、无需安装任何第三方网卡驱动（无需 Npcap/WinPcap）、零外部 NuGet 依赖，基于系统原生自带的 **.NET Framework 4.8** 与 Windows 内核 **ETW（Event Tracing for Windows）**，编译产出仅约 **144 KB** 单文件，拷贝到任意现代 Windows 电脑即可直接运行。
 
 ## 核心特性
 
-- **真正免装环境（约 130 KB 单文件）**：目标框架采用 Windows 10 (1903+) / Windows 11 出厂自带的 `.NET Framework 4.8`，零第三方 NuGet 包，无需额外安装 `.NET 8` 或任何运行时。
+- **真正免装环境（约 144 KB 单文件）**：目标框架采用 Windows 10 (1903+) / Windows 11 出厂自带的 `.NET Framework 4.8`，零第三方 NuGet 包，无需额外安装 `.NET 8` 或任何运行时。
 - **极致低占用启动与后台架构**：
   - 开机 `--minimized` 静默启动时延迟加载主窗口 XAML，异步单次查询与配置自启状态、零轮询单实例等待；
   - ETW 消费线程采用 Opcode 前置剪枝与 Buffer 级本地批量累加，显著降低高带宽下的 CPU 与原子锁开销；
@@ -35,7 +35,7 @@
 # 调试构建
 dotnet build -c Debug
 
-# 发布构建（产物位于 bin\Release\net48\NetFlowLite.exe，仅约 130 KB，可直接单独拷贝到其他电脑运行）
+# 发布构建（产物位于 bin\Release\net48\NetFlowLite.exe，仅约 144 KB，可直接单独拷贝到其他电脑运行）
 dotnet build -c Release
 ```
 
