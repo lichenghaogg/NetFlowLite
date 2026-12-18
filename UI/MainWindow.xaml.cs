@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -104,7 +105,22 @@ public sealed class TrafficRowViewModel : INotifyPropertyChanged
     }
 }
 
-public sealed record DateOption(string DateValue, string Label, bool IsToday)
+public enum DateRangeKind
+{
+    Today,
+    Last7Days,
+    Last30Days,
+    SingleDay,
+    SectionHeader
+}
+
+public sealed record DateOption(
+    string Key,
+    DateRangeKind Kind,
+    string Label,
+    DateTime? TargetDate,
+    bool IsSelectable,
+    bool IsSectionHeader = false)
 {
     public override string ToString() => Label;
 }
@@ -141,10 +157,14 @@ public partial class MainWindow : Window
     private readonly long[] _downSparkBuffer = new long[TrafficAggregator.SparklineCapacity];
 
     private LiveTrafficSnapshot? _latestSnapshot;
-    private DailyTrafficFile? _selectedHistoryFile;
-    private string _selectedDate;
-    private bool _isViewingToday = true;
+    private DateOption _selectedOption = new("today", DateRangeKind.Today, "今日", null, true);
+    private List<TrafficDisplayItem> _cachedPeriodItems = new();
+    private long _cachedPeriodTotalUp;
+    private long _cachedPeriodTotalDown;
+    private int _cachedPeriodDaysWithData;
     private bool _suppressUiEvents;
+
+    private bool IsViewingToday => _selectedOption.Kind == DateRangeKind.Today;
 
     private MonitorState? _lastBannerState;
     private string? _lastBannerMessage;
@@ -176,7 +196,6 @@ public partial class MainWindow : Window
         _aggregator = aggregator;
         _monitor = monitor;
         _iconService = iconService;
-        _selectedDate = aggregator.CurrentDate;
 
         Icon = _iconService.AppWindowIcon;
         LstTraffic.ItemsSource = _rows;
@@ -279,33 +298,71 @@ public partial class MainWindow : Window
 
     public void RefreshDateSelector()
     {
-        string today = _aggregator.CurrentDate;
-        var dates = _storage.GetAvailableDates(today);
+        DateTime today = ParseTodayDate(_aggregator.CurrentDate);
+        string todayStr = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+        // 仅检测最近 29 个历史自然日（加上今天共 30 天）中哪些日期存在有效流量数据
+        DateTime oldestDay = today.AddDays(-29);
+        var datesWithData = _storage.GetDatesWithData(oldestDay, today.AddDays(-1));
+
+        string previousKey = _selectedOption.Key;
 
         _suppressUiEvents = true;
         CmbDateSelector.Items.Clear();
 
-        DateOption? toSelect = null;
-        foreach (string date in dates)
+        var options = new List<DateOption>(34)
         {
-            bool isToday = string.Equals(date, today, StringComparison.Ordinal);
-            var option = new DateOption(date, isToday ? $"今天 ({date})" : date, isToday);
-            CmbDateSelector.Items.Add(option);
-            if (string.Equals(date, _selectedDate, StringComparison.Ordinal))
+            new("today", DateRangeKind.Today, $"今日 ({todayStr})", today, IsSelectable: true),
+            new("last7", DateRangeKind.Last7Days, "最近一周 (近 7 天)", today, IsSelectable: true),
+            new("last30", DateRangeKind.Last30Days, "最近一个月 (近 30 天)", today, IsSelectable: true),
+            new("header:days", DateRangeKind.SectionHeader, "最近 30 天按日选择", null, IsSelectable: false, IsSectionHeader: true)
+        };
+
+        for (int offset = 1; offset <= 29; offset++)
+        {
+            DateTime day = today.AddDays(-offset);
+            string dateStr = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string weekday = GetChineseWeekday(day.DayOfWeek);
+            bool hasData = datesWithData.Contains(dateStr);
+            string label = hasData ? $"{dateStr}  {weekday}" : $"{dateStr}  {weekday}  (无数据)";
+            options.Add(new DateOption($"day:{dateStr}", DateRangeKind.SingleDay, label, day, IsSelectable: hasData));
+        }
+
+        DateOption? toSelect = null;
+        foreach (var opt in options)
+        {
+            CmbDateSelector.Items.Add(opt);
+            if (opt.IsSelectable && string.Equals(opt.Key, previousKey, StringComparison.Ordinal))
             {
-                toSelect = option;
+                toSelect = opt;
             }
         }
 
-        if (toSelect == null && CmbDateSelector.Items.Count > 0)
-        {
-            toSelect = (DateOption)CmbDateSelector.Items[0]!;
-            _selectedDate = toSelect.DateValue;
-            _isViewingToday = toSelect.IsToday;
-        }
-
+        toSelect ??= options[0];
+        _selectedOption = toSelect;
         CmbDateSelector.SelectedItem = toSelect;
         _suppressUiEvents = false;
+    }
+
+    private static DateTime ParseTodayDate(string dateStr)
+    {
+        return DateTime.TryParseExact(dateStr, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
+            ? dt.Date
+            : DateTime.Today;
+    }
+
+    private static string GetChineseWeekday(DayOfWeek dayOfWeek)
+    {
+        return dayOfWeek switch
+        {
+            DayOfWeek.Monday => "周一",
+            DayOfWeek.Tuesday => "周二",
+            DayOfWeek.Wednesday => "周三",
+            DayOfWeek.Thursday => "周四",
+            DayOfWeek.Friday => "周五",
+            DayOfWeek.Saturday => "周六",
+            _ => "周日"
+        };
     }
 
     public void ApplyLiveSnapshot(LiveTrafficSnapshot snapshot)
@@ -316,9 +373,9 @@ public partial class MainWindow : Window
 
         if (dateRolled)
         {
-            if (_isViewingToday)
-                _selectedDate = snapshot.CurrentDate;
             RefreshDateSelector();
+            if (!IsViewingToday)
+                ReloadSelectedPeriodData();
         }
 
         if (!IsVisible)
@@ -326,7 +383,7 @@ public partial class MainWindow : Window
 
         UpdateMonitorBanner();
 
-        if (_isViewingToday)
+        if (IsViewingToday)
         {
             RenderTodayView(snapshot);
         }
@@ -347,13 +404,14 @@ public partial class MainWindow : Window
 
         UpdateMonitorBanner();
 
-        if (_isViewingToday && _latestSnapshot != null)
+        if (IsViewingToday && _latestSnapshot != null)
         {
             RenderTodayView(_latestSnapshot);
         }
-        else if (!_isViewingToday)
+        else if (!IsViewingToday)
         {
-            RenderHistoryView();
+            ReloadSelectedPeriodData();
+            RenderPeriodView();
         }
 
         AdjustAppNameColumnWidth();
@@ -362,18 +420,19 @@ public partial class MainWindow : Window
     public void ExportCurrentViewCsv()
     {
         var items = GetCurrentFilteredItems();
+        var (periodLabel, fileSuffix) = GetCurrentExportLabels();
         var dialog = new Microsoft.Win32.SaveFileDialog
         {
             Title = "导出流量统计为 CSV",
             Filter = "CSV 表格文件 (*.csv)|*.csv",
-            FileName = $"NetFlowLite_{_selectedDate}.csv"
+            FileName = $"NetFlowLite_{fileSuffix}.csv"
         };
 
         if (dialog.ShowDialog(IsVisible ? this : null) == true)
         {
             try
             {
-                _storage.ExportCsv(dialog.FileName, _selectedDate, items, _isViewingToday);
+                _storage.ExportCsv(dialog.FileName, periodLabel, items, IsViewingToday);
                 TxtFooterHint.Text = $"已导出至 {Path.GetFileName(dialog.FileName)}";
             }
             catch (Exception ex)
@@ -386,6 +445,23 @@ public partial class MainWindow : Window
                     MessageBoxImage.Error);
             }
         }
+    }
+
+    private (string PeriodLabel, string FileSuffix) GetCurrentExportLabels()
+    {
+        DateTime today = ParseTodayDate(_aggregator.CurrentDate);
+        string todayStr = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+        return _selectedOption.Kind switch
+        {
+            DateRangeKind.Today => (todayStr, todayStr),
+            DateRangeKind.Last7Days => ($"{today.AddDays(-6):yyyy-MM-dd} ~ {todayStr}", $"最近一周_{todayStr}"),
+            DateRangeKind.Last30Days => ($"{today.AddDays(-29):yyyy-MM-dd} ~ {todayStr}", $"最近一个月_{todayStr}"),
+            DateRangeKind.SingleDay when _selectedOption.TargetDate.HasValue => (
+                _selectedOption.TargetDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                _selectedOption.TargetDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
+            _ => (todayStr, todayStr)
+        };
     }
 
     private void RenderTodayView(LiveTrafficSnapshot snapshot)
@@ -411,44 +487,93 @@ public partial class MainWindow : Window
         BindItemsToList(FilterAndSort(snapshot.Items, isLive: true));
     }
 
-    private void RenderHistoryView()
+    private void ReloadSelectedPeriodData()
     {
-        _selectedHistoryFile = _storage.LoadDaily(_selectedDate);
-        var historyItems = new List<TrafficDisplayItem>();
+        DateTime today = ParseTodayDate(_aggregator.CurrentDate);
+        DateTime startDate;
+        DateTime endDate;
+        string pidTag;
+        DailyTrafficFile? liveToday = null;
+
+        switch (_selectedOption.Kind)
+        {
+            case DateRangeKind.Last7Days:
+                startDate = today.AddDays(-6);
+                endDate = today;
+                pidTag = "近 7 天";
+                liveToday = _aggregator.CreateTodaySnapshotReadOnly();
+                break;
+            case DateRangeKind.Last30Days:
+                startDate = today.AddDays(-29);
+                endDate = today;
+                pidTag = "近 30 天";
+                liveToday = _aggregator.CreateTodaySnapshotReadOnly();
+                break;
+            case DateRangeKind.SingleDay when _selectedOption.TargetDate.HasValue:
+                startDate = _selectedOption.TargetDate.Value.Date;
+                endDate = startDate;
+                pidTag = "历史";
+                break;
+            default:
+                _cachedPeriodItems = new List<TrafficDisplayItem>();
+                _cachedPeriodTotalUp = 0;
+                _cachedPeriodTotalDown = 0;
+                _cachedPeriodDaysWithData = 0;
+                return;
+        }
+
+        var (entries, daysWithData) = _storage.AggregateDateRange(startDate, endDate, liveToday);
+        var items = new List<TrafficDisplayItem>(entries.Count);
         long totalUp = 0;
         long totalDown = 0;
 
-        if (_selectedHistoryFile != null)
+        foreach (var app in entries)
         {
-            foreach (var app in _selectedHistoryFile.Apps.Values)
+            totalUp += app.UploadBytes;
+            totalDown += app.DownloadBytes;
+            items.Add(new TrafficDisplayItem
             {
-                totalUp += app.UploadBytes;
-                totalDown += app.DownloadBytes;
-                historyItems.Add(new TrafficDisplayItem
-                {
-                    RowKey = $"hist:{app.AppKey}",
-                    AppKey = app.AppKey,
-                    Pid = null,
-                    PidLabel = "历史",
-                    ProcessName = app.ProcessName,
-                    DisplayName = app.DisplayName,
-                    ExecutablePath = app.ExecutablePath,
-                    UploadSpeedBps = 0,
-                    DownloadSpeedBps = 0,
-                    PeriodUploadBytes = app.UploadBytes,
-                    PeriodDownloadBytes = app.DownloadBytes
-                });
-            }
+                RowKey = $"period:{_selectedOption.Key}:{app.AppKey}",
+                AppKey = app.AppKey,
+                Pid = null,
+                PidLabel = pidTag,
+                ProcessName = app.ProcessName,
+                DisplayName = app.DisplayName,
+                ExecutablePath = app.ExecutablePath,
+                UploadSpeedBps = 0,
+                DownloadSpeedBps = 0,
+                PeriodUploadBytes = app.UploadBytes,
+                PeriodDownloadBytes = app.DownloadBytes
+            });
         }
+
+        _cachedPeriodItems = items;
+        _cachedPeriodTotalUp = totalUp;
+        _cachedPeriodTotalDown = totalDown;
+        _cachedPeriodDaysWithData = daysWithData;
+    }
+
+    private void RenderPeriodView()
+    {
+        string prefix = _selectedOption.Kind switch
+        {
+            DateRangeKind.Last7Days => "近 7 天",
+            DateRangeKind.Last30Days => "近 30 天",
+            DateRangeKind.SingleDay when _selectedOption.TargetDate.HasValue =>
+                _selectedOption.TargetDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            _ => "所选周期"
+        };
 
         TxtTotalUpSpeed.Text = "—";
         TxtTotalDownSpeed.Text = "—";
-        TxtPeriodTotalUp.Text = $"{_selectedDate} 上行 {ByteFormatter.FormatBytes(totalUp)}";
-        TxtPeriodTotalDown.Text = $"{_selectedDate} 下行 {ByteFormatter.FormatBytes(totalDown)}";
-        TxtPeriodGrandTotal.Text = ByteFormatter.FormatBytes(totalUp + totalDown);
-        TxtActiveSummary.Text = $"历史日期 · 共 {historyItems.Count} 个软件产生流量";
+        TxtPeriodTotalUp.Text = $"{prefix}上行 {ByteFormatter.FormatBytes(_cachedPeriodTotalUp)}";
+        TxtPeriodTotalDown.Text = $"{prefix}下行 {ByteFormatter.FormatBytes(_cachedPeriodTotalDown)}";
+        TxtPeriodGrandTotal.Text = ByteFormatter.FormatBytes(_cachedPeriodTotalUp + _cachedPeriodTotalDown);
+        TxtActiveSummary.Text = _selectedOption.Kind is DateRangeKind.Last7Days or DateRangeKind.Last30Days
+            ? $"{prefix}（共 {_cachedPeriodDaysWithData} 天有记录）· {_cachedPeriodItems.Count} 个软件"
+            : $"{prefix} 历史账单 · 共 {_cachedPeriodItems.Count} 个软件产生流量";
 
-        UpdateRatioBar(totalUp, totalDown);
+        UpdateRatioBar(_cachedPeriodTotalUp, _cachedPeriodTotalDown);
         ClearSparklines();
 
         ColUploadSpeed.Width = 0;
@@ -457,7 +582,7 @@ public partial class MainWindow : Window
 
         ChkMergeSameApp.IsEnabled = false;
 
-        BindItemsToList(FilterAndSort(historyItems, isLive: false));
+        BindItemsToList(FilterAndSort(_cachedPeriodItems, isLive: false));
     }
 
     private void UpdateRatioBar(long upBytes, long downBytes)
@@ -536,31 +661,10 @@ public partial class MainWindow : Window
 
     private List<TrafficDisplayItem> GetCurrentFilteredItems()
     {
-        if (_isViewingToday && _latestSnapshot != null)
+        if (IsViewingToday && _latestSnapshot != null)
             return FilterAndSort(_latestSnapshot.Items, isLive: true);
 
-        var historyItems = new List<TrafficDisplayItem>();
-        var file = _selectedHistoryFile ?? _storage.LoadDaily(_selectedDate);
-        if (file != null)
-        {
-            foreach (var app in file.Apps.Values)
-            {
-                historyItems.Add(new TrafficDisplayItem
-                {
-                    RowKey = $"hist:{app.AppKey}",
-                    AppKey = app.AppKey,
-                    Pid = null,
-                    PidLabel = "历史",
-                    ProcessName = app.ProcessName,
-                    DisplayName = app.DisplayName,
-                    ExecutablePath = app.ExecutablePath,
-                    PeriodUploadBytes = app.UploadBytes,
-                    PeriodDownloadBytes = app.DownloadBytes
-                });
-            }
-        }
-
-        return FilterAndSort(historyItems, isLive: false);
+        return FilterAndSort(_cachedPeriodItems, isLive: false);
     }
 
     private List<TrafficDisplayItem> FilterAndSort(IEnumerable<TrafficDisplayItem> source, bool isLive)
@@ -683,10 +787,10 @@ public partial class MainWindow : Window
             TxtEmptyTitle.Text = $"未找到匹配“{TxtSearch.Text.Trim()}”的软件";
             TxtEmptySubTitle.Text = "尝试更换关键词，或点击搜索框右侧 × 清空过滤";
         }
-        else if (!_isViewingToday)
+        else if (!IsViewingToday)
         {
-            TxtEmptyTitle.Text = $"{_selectedDate} 暂无记录";
-            TxtEmptySubTitle.Text = "该日期未记录到任何软件流量";
+            TxtEmptyTitle.Text = $"{_selectedOption.Label} 暂无记录";
+            TxtEmptySubTitle.Text = "该时间范围内未记录到任何软件流量";
         }
         else if (_monitor.State == MonitorState.RequiresAdmin)
         {
@@ -761,13 +865,27 @@ public partial class MainWindow : Window
         if (_suppressUiEvents || CmbDateSelector.SelectedItem is not DateOption opt)
             return;
 
-        _selectedDate = opt.DateValue;
-        _isViewingToday = opt.IsToday;
+        // 兜底保护：若通过键盘等途径落到不可选项，自动恢复到之前有效选项
+        if (!opt.IsSelectable)
+        {
+            _suppressUiEvents = true;
+            CmbDateSelector.SelectedItem = _selectedOption;
+            _suppressUiEvents = false;
+            return;
+        }
 
-        if (_isViewingToday && _latestSnapshot != null)
-            RenderTodayView(_latestSnapshot);
+        _selectedOption = opt;
+
+        if (IsViewingToday)
+        {
+            if (_latestSnapshot != null)
+                RenderTodayView(_latestSnapshot);
+        }
         else
-            RenderHistoryView();
+        {
+            ReloadSelectedPeriodData();
+            RenderPeriodView();
+        }
     }
 
     private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
@@ -776,10 +894,10 @@ public partial class MainWindow : Window
         TxtSearchPlaceholder.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
         BtnClearSearch.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
 
-        if (_isViewingToday && _latestSnapshot != null)
+        if (IsViewingToday && _latestSnapshot != null)
             RenderTodayView(_latestSnapshot);
         else
-            RenderHistoryView();
+            RenderPeriodView();
     }
 
     private void OnClearSearchClick(object sender, RoutedEventArgs e)
@@ -797,7 +915,7 @@ public partial class MainWindow : Window
         _settings.MergeSameAppProcesses = ChkMergeSameApp.IsChecked == true;
         _storage.SaveSettings(_settings);
 
-        if (_isViewingToday && _latestSnapshot != null)
+        if (IsViewingToday && _latestSnapshot != null)
         {
             var snapshot = _aggregator.GetDisplaySnapshot(_settings);
             _latestSnapshot = snapshot;
@@ -805,7 +923,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            RenderHistoryView();
+            RenderPeriodView();
         }
     }
 
@@ -826,10 +944,10 @@ public partial class MainWindow : Window
 
         UpdateColumnHeaderSortIndicators();
 
-        if (_isViewingToday && _latestSnapshot != null)
+        if (IsViewingToday && _latestSnapshot != null)
             RenderTodayView(_latestSnapshot);
         else
-            RenderHistoryView();
+            RenderPeriodView();
     }
 
     private void OnAutoStartCheckClick(object sender, RoutedEventArgs e)

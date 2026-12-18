@@ -97,8 +97,8 @@
                                         BorderThickness="1"
                                         CornerRadius="8"
                                         Padding="4"
-                                        MinWidth="{TemplateBinding ActualWidth}"
-                                        MaxHeight="280"
+                                        MinWidth="236"
+                                        MaxHeight="340"
                                         Margin="0,5,0,8">
                                     <Border.Effect>
                                         <DropShadowEffect BlurRadius="18" ShadowDepth="4" Opacity="0.5" Color="#000000"/>
@@ -115,6 +115,7 @@
             <Setter Property="ItemContainerStyle">
                 <Setter.Value>
                     <Style TargetType="ComboBoxItem">
+                        <Setter Property="IsEnabled" Value="{Binding IsSelectable}"/>
                         <Setter Property="Foreground" Value="#E2E8F0"/>
                         <Setter Property="Background" Value="Transparent"/>
                         <Setter Property="Padding" Value="10,7"/>
@@ -124,6 +125,8 @@
                                 <ControlTemplate TargetType="ComboBoxItem">
                                     <Border x:Name="Bd"
                                             Background="{TemplateBinding Background}"
+                                            BorderBrush="Transparent"
+                                            BorderThickness="0"
                                             CornerRadius="5"
                                             Margin="0,1"
                                             Padding="{TemplateBinding Padding}">
@@ -137,6 +140,21 @@
                                             <Setter TargetName="Bd" Property="Background" Value="#2563EB"/>
                                             <Setter Property="Foreground" Value="#FFFFFF"/>
                                         </Trigger>
+                                        <Trigger Property="IsEnabled" Value="False">
+                                            <Setter Property="Foreground" Value="#475569"/>
+                                            <Setter Property="Cursor" Value="Arrow"/>
+                                            <Setter TargetName="Bd" Property="Background" Value="Transparent"/>
+                                        </Trigger>
+                                        <DataTrigger Binding="{Binding IsSectionHeader}" Value="True">
+                                            <Setter Property="Foreground" Value="#64748B"/>
+                                            <Setter Property="FontSize" Value="11"/>
+                                            <Setter Property="FontWeight" Value="SemiBold"/>
+                                            <Setter Property="Padding" Value="10,8,10,4"/>
+                                            <Setter TargetName="Bd" Property="BorderBrush" Value="#253046"/>
+                                            <Setter TargetName="Bd" Property="BorderThickness" Value="0,1,0,0"/>
+                                            <Setter TargetName="Bd" Property="CornerRadius" Value="0"/>
+                                            <Setter TargetName="Bd" Property="Margin" Value="4,4,4,1"/>
+                                        </DataTrigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
                             </Setter.Value>
@@ -559,7 +577,7 @@
 
                     <ComboBox x:Name="CmbDateSelector"
                               Grid.Column="0"
-                              Width="168"
+                              Width="196"
                               Height="32"
                               Margin="0,0,10,0"
                               Style="{StaticResource DarkComboBoxStyle}"

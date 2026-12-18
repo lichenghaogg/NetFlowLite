@@ -646,6 +646,17 @@ public sealed class TrafficAggregator
     }
 
     /// <summary>
+    /// 只读导出当前当日汇总快照（不清除脏标记，供多日区间汇总实时合并今日数据）。
+    /// </summary>
+    public DailyTrafficFile CreateTodaySnapshotReadOnly()
+    {
+        lock (_sync)
+        {
+            return BuildDailyFileUnlocked(_currentDate);
+        }
+    }
+
+    /// <summary>
     /// 导出当前当日汇总用于持久化落盘，并清除脏标记。
     /// </summary>
     public DailyTrafficFile CreateTodaySnapshotForSave()

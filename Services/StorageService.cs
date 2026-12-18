@@ -38,11 +38,13 @@ public sealed class StorageService
     public string RootDirectory => _rootDir;
     public string DataDirectory => _dataDir;
 
-    public StorageService()
+    public StorageService(string? customRootDir = null)
     {
-        _rootDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "NetFlowLite");
+        _rootDir = string.IsNullOrWhiteSpace(customRootDir)
+            ? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "NetFlowLite")
+            : customRootDir!;
         _dataDir = Path.Combine(_rootDir, "data");
         _settingsPath = Path.Combine(_rootDir, "settings.json");
 
@@ -132,29 +134,93 @@ public sealed class StorageService
     }
 
     /// <summary>
-    /// 获取所有已保存的日期列表（降序，始终包含今天）。
+    /// 检测指定日期范围内（闭区间）哪些日期存在有效流量数据（至少有一条 TotalBytes > 0 的记录）。
     /// </summary>
-    public List<string> GetAvailableDates(string todayDate)
+    public HashSet<string> GetDatesWithData(DateTime startDate, DateTime endDate)
     {
-        var dates = new HashSet<string>(StringComparer.Ordinal) { todayDate };
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        DateTime cursor = startDate.Date;
+        DateTime end = endDate.Date;
 
-        try
+        while (cursor <= end)
         {
-            foreach (string file in Directory.EnumerateFiles(_dataDir, "*.json"))
+            string dateStr = cursor.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var file = LoadDaily(dateStr);
+            if (file != null && file.Apps.Values.Any(a => a.TotalBytes > 0))
             {
-                string name = Path.GetFileNameWithoutExtension(file);
-                if (DateTime.TryParseExact(name, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
-                {
-                    dates.Add(name);
-                }
+                result.Add(dateStr);
             }
-        }
-        catch
-        {
-            // 忽略目录枚举异常
+            cursor = cursor.AddDays(1);
         }
 
-        return dates.OrderByDescending(d => d, StringComparer.Ordinal).ToList();
+        return result;
+    }
+
+    /// <summary>
+    /// 按软件维度聚合指定日期范围（闭区间）的累计流量；若范围包含当日，则优先合并实时内存快照确保数据最新。
+    /// </summary>
+    public (List<DailyAppEntry> Entries, int DaysWithData) AggregateDateRange(
+        DateTime startDate,
+        DateTime endDate,
+        DailyTrafficFile? liveTodaySnapshot)
+    {
+        var merged = new Dictionary<string, DailyAppEntry>(StringComparer.OrdinalIgnoreCase);
+        int daysWithData = 0;
+
+        DateTime cursor = startDate.Date;
+        DateTime end = endDate.Date;
+
+        while (cursor <= end)
+        {
+            string dateStr = cursor.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            DailyTrafficFile? file = liveTodaySnapshot != null &&
+                                     string.Equals(dateStr, liveTodaySnapshot.Date, StringComparison.Ordinal)
+                ? liveTodaySnapshot
+                : LoadDaily(dateStr);
+
+            if (file != null && file.Apps.Count > 0)
+            {
+                bool dayHasTraffic = false;
+                foreach (var app in file.Apps.Values)
+                {
+                    if (app.TotalBytes <= 0)
+                        continue;
+
+                    dayHasTraffic = true;
+                    if (!merged.TryGetValue(app.AppKey, out var agg))
+                    {
+                        merged[app.AppKey] = new DailyAppEntry
+                        {
+                            AppKey = app.AppKey,
+                            ProcessName = app.ProcessName,
+                            DisplayName = app.DisplayName,
+                            ExecutablePath = app.ExecutablePath,
+                            UploadBytes = app.UploadBytes,
+                            DownloadBytes = app.DownloadBytes,
+                            LastSeenUtc = app.LastSeenUtc
+                        };
+                    }
+                    else
+                    {
+                        agg.UploadBytes += app.UploadBytes;
+                        agg.DownloadBytes += app.DownloadBytes;
+                        if (app.LastSeenUtc > agg.LastSeenUtc)
+                            agg.LastSeenUtc = app.LastSeenUtc;
+                        if (string.IsNullOrEmpty(agg.ExecutablePath) && !string.IsNullOrEmpty(app.ExecutablePath))
+                            agg.ExecutablePath = app.ExecutablePath;
+                        if (string.IsNullOrEmpty(agg.DisplayName) && !string.IsNullOrEmpty(app.DisplayName))
+                            agg.DisplayName = app.DisplayName;
+                    }
+                }
+
+                if (dayHasTraffic)
+                    daysWithData++;
+            }
+
+            cursor = cursor.AddDays(1);
+        }
+
+        return (merged.Values.ToList(), daysWithData);
     }
 
     /// <summary>
