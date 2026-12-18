@@ -110,23 +110,17 @@ public enum DateRangeKind
     Today,
     Last7Days,
     Last30Days,
-    SingleDay,
-    SectionHeader
-}
-
-public sealed record DateOption(
-    string Key,
-    DateRangeKind Kind,
-    string Label,
-    DateTime? TargetDate,
-    bool IsSelectable,
-    bool IsSectionHeader = false)
-{
-    public override string ToString() => Label;
+    SingleDay
 }
 
 public partial class MainWindow : Window
 {
+    private static readonly string[] ChineseMonths =
+    {
+        "一月", "二月", "三月", "四月", "五月", "六月",
+        "七月", "八月", "九月", "十月", "十一月", "十二月"
+    };
+
     // 静态冻结画刷，杜绝每秒刷新产生额外 Brush 堆分配
     private static readonly SolidColorBrush RunningDotBrush = CreateFrozenBrush(34, 197, 94);
     private static readonly SolidColorBrush RunningPillBg = CreateFrozenBrush(29, 34, 197, 94);
@@ -146,6 +140,22 @@ public partial class MainWindow : Window
     private static readonly SolidColorBrush HeaderActiveBrush = CreateFrozenBrush(56, 189, 248);
     private static readonly SolidColorBrush HeaderNormalBrush = CreateFrozenBrush(136, 150, 174);
 
+    // 日历弹窗专用冻结画刷
+    private static readonly SolidColorBrush CalSelectedBg = CreateFrozenBrush(0, 149, 255);
+    private static readonly SolidColorBrush CalSelectedFg = CreateFrozenBrush(255, 255, 255);
+    private static readonly SolidColorBrush CalRangeBg = CreateFrozenBrush(38, 0, 149, 255);
+    private static readonly SolidColorBrush CalRangeBorder = CreateFrozenBrush(72, 0, 149, 255);
+    private static readonly SolidColorBrush CalTodayBg = CreateFrozenBrush(34, 43, 62);
+    private static readonly SolidColorBrush CalTodayBorder = CreateFrozenBrush(59, 82, 122);
+    private static readonly SolidColorBrush CalNormalFg = CreateFrozenBrush(226, 232, 240);
+    private static readonly SolidColorBrush CalDisabledFg = CreateFrozenBrush(70, 83, 106);
+    private static readonly SolidColorBrush CalOutOfMonthFg = CreateFrozenBrush(45, 55, 75);
+    private static readonly SolidColorBrush PresetActiveBg = CreateFrozenBrush(0, 149, 255);
+    private static readonly SolidColorBrush PresetActiveBorder = CreateFrozenBrush(56, 189, 248);
+    private static readonly SolidColorBrush PresetIdleBg = CreateFrozenBrush(28, 37, 56);
+    private static readonly SolidColorBrush PresetIdleBorder = CreateFrozenBrush(40, 53, 78);
+    private static readonly SolidColorBrush PresetIdleFg = CreateFrozenBrush(203, 213, 225);
+
     private readonly AppSettings _settings;
     private readonly StorageService _storage;
     private readonly TrafficAggregator _aggregator;
@@ -157,14 +167,17 @@ public partial class MainWindow : Window
     private readonly long[] _downSparkBuffer = new long[TrafficAggregator.SparklineCapacity];
 
     private LiveTrafficSnapshot? _latestSnapshot;
-    private DateOption _selectedOption = new("today", DateRangeKind.Today, "今日", null, true);
+    private DateRangeKind _selectedKind = DateRangeKind.Today;
+    private DateTime? _selectedSingleDate;
+    private DateTime _calendarDisplayMonth = new(DateTime.Today.Year, DateTime.Today.Month, 1);
+    private HashSet<string> _datesWithData = new(StringComparer.Ordinal);
     private List<TrafficDisplayItem> _cachedPeriodItems = new();
     private long _cachedPeriodTotalUp;
     private long _cachedPeriodTotalDown;
     private int _cachedPeriodDaysWithData;
     private bool _suppressUiEvents;
 
-    private bool IsViewingToday => _selectedOption.Kind == DateRangeKind.Today;
+    private bool IsViewingToday => _selectedKind == DateRangeKind.Today;
 
     private MonitorState? _lastBannerState;
     private string? _lastBannerMessage;
@@ -299,49 +312,218 @@ public partial class MainWindow : Window
     public void RefreshDateSelector()
     {
         DateTime today = ParseTodayDate(_aggregator.CurrentDate);
-        string todayStr = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-
-        // 仅检测最近 29 个历史自然日（加上今天共 30 天）中哪些日期存在有效流量数据
         DateTime oldestDay = today.AddDays(-29);
-        var datesWithData = _storage.GetDatesWithData(oldestDay, today.AddDays(-1));
+        _datesWithData = _storage.GetDatesWithData(oldestDay, today.AddDays(-1));
 
-        string previousKey = _selectedOption.Key;
-
-        _suppressUiEvents = true;
-        CmbDateSelector.Items.Clear();
-
-        var options = new List<DateOption>(34)
+        // 若此前选中的单日已滑出近 30 天范围或无数据，自动回退今日
+        if (_selectedKind == DateRangeKind.SingleDay)
         {
-            new("today", DateRangeKind.Today, $"今日 ({todayStr})", today, IsSelectable: true),
-            new("last7", DateRangeKind.Last7Days, "最近一周 (近 7 天)", today, IsSelectable: true),
-            new("last30", DateRangeKind.Last30Days, "最近一个月 (近 30 天)", today, IsSelectable: true),
-            new("header:days", DateRangeKind.SectionHeader, "最近 30 天按日选择", null, IsSelectable: false, IsSectionHeader: true)
-        };
-
-        for (int offset = 1; offset <= 29; offset++)
-        {
-            DateTime day = today.AddDays(-offset);
-            string dateStr = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            string weekday = GetChineseWeekday(day.DayOfWeek);
-            bool hasData = datesWithData.Contains(dateStr);
-            string label = hasData ? $"{dateStr}  {weekday}" : $"{dateStr}  {weekday}  (无数据)";
-            options.Add(new DateOption($"day:{dateStr}", DateRangeKind.SingleDay, label, day, IsSelectable: hasData));
-        }
-
-        DateOption? toSelect = null;
-        foreach (var opt in options)
-        {
-            CmbDateSelector.Items.Add(opt);
-            if (opt.IsSelectable && string.Equals(opt.Key, previousKey, StringComparison.Ordinal))
+            if (!_selectedSingleDate.HasValue ||
+                _selectedSingleDate.Value < oldestDay ||
+                _selectedSingleDate.Value >= today ||
+                !_datesWithData.Contains(_selectedSingleDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
             {
-                toSelect = opt;
+                _selectedKind = DateRangeKind.Today;
+                _selectedSingleDate = null;
             }
         }
 
-        toSelect ??= options[0];
-        _selectedOption = toSelect;
-        CmbDateSelector.SelectedItem = toSelect;
-        _suppressUiEvents = false;
+        UpdateSelectedDateTriggerLabel();
+
+        if (PopupDatePicker.IsOpen)
+        {
+            RenderCalendarPopup();
+        }
+    }
+
+    private void UpdateSelectedDateTriggerLabel()
+    {
+        DateTime today = ParseTodayDate(_aggregator.CurrentDate);
+        string todayStr = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+        TxtSelectedDateLabel.Text = _selectedKind switch
+        {
+            DateRangeKind.Today => $"今日 ({todayStr})",
+            DateRangeKind.Last7Days => "最近一周 (近 7 天)",
+            DateRangeKind.Last30Days => "最近一个月 (近 30 天)",
+            DateRangeKind.SingleDay when _selectedSingleDate.HasValue =>
+                $"{_selectedSingleDate.Value:yyyy-MM-dd}  {GetChineseWeekday(_selectedSingleDate.Value.DayOfWeek)}",
+            _ => $"今日 ({todayStr})"
+        };
+    }
+
+    private void RenderCalendarPopup()
+    {
+        DateTime today = ParseTodayDate(_aggregator.CurrentDate);
+        DateTime oldestDay = today.AddDays(-29);
+        DateTime minMonth = new(oldestDay.Year, oldestDay.Month, 1);
+        DateTime maxMonth = new(today.Year, today.Month, 1);
+
+        if (_calendarDisplayMonth < minMonth)
+            _calendarDisplayMonth = minMonth;
+        if (_calendarDisplayMonth > maxMonth)
+            _calendarDisplayMonth = maxMonth;
+
+        // 1. 刷新顶部 3 个快捷周期按钮的高亮态
+        ApplyPresetButtonStyle(BtnPresetToday, _selectedKind == DateRangeKind.Today);
+        ApplyPresetButtonStyle(BtnPresetLast7, _selectedKind == DateRangeKind.Last7Days);
+        ApplyPresetButtonStyle(BtnPresetLast30, _selectedKind == DateRangeKind.Last30Days);
+
+        // 2. 刷新月份标题与翻页按钮状态（例如：十二月 2026）
+        TxtCalendarMonthTitle.Text = $"{ChineseMonths[_calendarDisplayMonth.Month - 1]} {_calendarDisplayMonth.Year}";
+        BtnPrevMonth.IsEnabled = _calendarDisplayMonth > minMonth;
+        BtnNextMonth.IsEnabled = _calendarDisplayMonth < maxMonth;
+
+        // 3. 按周一为每周第一天渲染 35 或 42 个日期格
+        CalendarDaysGrid.Children.Clear();
+        var dayStyle = (Style)FindResource("CalendarDayButtonStyle");
+
+        int daysInMonth = DateTime.DaysInMonth(_calendarDisplayMonth.Year, _calendarDisplayMonth.Month);
+        int leadingDays = ((int)_calendarDisplayMonth.DayOfWeek + 6) % 7; // Monday=0 ... Sunday=6
+        int totalRows = (leadingDays + daysInMonth + 6) / 7;
+        int totalCells = totalRows * 7;
+
+        DateTime gridStart = _calendarDisplayMonth.AddDays(-leadingDays);
+        DateTime last7Start = today.AddDays(-6);
+
+        for (int i = 0; i < totalCells; i++)
+        {
+            DateTime cellDate = gridStart.AddDays(i);
+            bool isCurrentMonth = cellDate.Month == _calendarDisplayMonth.Month && cellDate.Year == _calendarDisplayMonth.Year;
+
+            var btn = new System.Windows.Controls.Button
+            {
+                Content = cellDate.Day.ToString(CultureInfo.InvariantCulture),
+                Style = dayStyle
+            };
+
+            if (!isCurrentMonth)
+            {
+                // 相邻月份补位日期（如参考图中的 30 / 1 2 3）：淡灰不可选
+                btn.IsEnabled = false;
+                btn.Foreground = CalOutOfMonthFg;
+                btn.Tag = "Disabled";
+            }
+            else
+            {
+                string dateStr = cellDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                bool isToday = cellDate == today;
+                bool in30DayWindow = cellDate >= oldestDay && cellDate <= today;
+                bool hasData = isToday || (in30DayWindow && _datesWithData.Contains(dateStr));
+
+                bool isSelected = (isToday && _selectedKind == DateRangeKind.Today) ||
+                                  (_selectedKind == DateRangeKind.SingleDay && _selectedSingleDate == cellDate);
+
+                bool isInActiveRange =
+                    (_selectedKind == DateRangeKind.Last7Days && cellDate >= last7Start && cellDate <= today && hasData) ||
+                    (_selectedKind == DateRangeKind.Last30Days && in30DayWindow && hasData);
+
+                if (isSelected)
+                {
+                    btn.Background = CalSelectedBg;
+                    btn.Foreground = CalSelectedFg;
+                    btn.FontWeight = FontWeights.Bold;
+                    btn.Tag = "Selected";
+                    btn.ToolTip = isToday ? $"{dateStr}（今日）" : $"{dateStr}（当前已选）";
+                    DateTime captured = cellDate;
+                    btn.Click += (_, _) => SelectCalendarDay(captured);
+                }
+                else if (!hasData)
+                {
+                    btn.IsEnabled = false;
+                    btn.Foreground = CalDisabledFg;
+                    btn.Tag = "Disabled";
+                    btn.ToolTip = cellDate > today
+                        ? $"{dateStr}（未来日期）"
+                        : cellDate < oldestDay
+                            ? $"{dateStr}（超出近 30 天范围）"
+                            : $"{dateStr}（无流量数据）";
+                }
+                else if (isInActiveRange)
+                {
+                    btn.Background = CalRangeBg;
+                    btn.BorderBrush = CalRangeBorder;
+                    btn.Foreground = CalNormalFg;
+                    btn.FontWeight = isToday ? FontWeights.SemiBold : FontWeights.Normal;
+                    btn.Tag = "InRange";
+                    btn.ToolTip = isToday ? $"{dateStr}（今日，点击切换单日）" : $"{dateStr}（有记录，点击查看当日）";
+                    DateTime captured = cellDate;
+                    btn.Click += (_, _) => SelectCalendarDay(captured);
+                }
+                else if (isToday)
+                {
+                    btn.Background = CalTodayBg;
+                    btn.BorderBrush = CalTodayBorder;
+                    btn.Foreground = CalNormalFg;
+                    btn.FontWeight = FontWeights.SemiBold;
+                    btn.Tag = "Normal";
+                    btn.ToolTip = $"{dateStr}（今日）";
+                    DateTime captured = cellDate;
+                    btn.Click += (_, _) => SelectCalendarDay(captured);
+                }
+                else
+                {
+                    btn.Foreground = CalNormalFg;
+                    btn.Tag = "Normal";
+                    btn.ToolTip = $"{dateStr}（有记录，点击查看当日）";
+                    DateTime captured = cellDate;
+                    btn.Click += (_, _) => SelectCalendarDay(captured);
+                }
+            }
+
+            CalendarDaysGrid.Children.Add(btn);
+        }
+    }
+
+    private static void ApplyPresetButtonStyle(System.Windows.Controls.Button btn, bool active)
+    {
+        if (active)
+        {
+            btn.Background = PresetActiveBg;
+            btn.BorderBrush = PresetActiveBorder;
+            btn.Foreground = CalSelectedFg;
+            btn.FontWeight = FontWeights.SemiBold;
+        }
+        else
+        {
+            btn.Background = PresetIdleBg;
+            btn.BorderBrush = PresetIdleBorder;
+            btn.Foreground = PresetIdleFg;
+            btn.FontWeight = FontWeights.Normal;
+        }
+    }
+
+    private void SelectDateRange(DateRangeKind kind, DateTime? singleDate = null)
+    {
+        _selectedKind = kind;
+        _selectedSingleDate = kind == DateRangeKind.SingleDay ? singleDate?.Date : null;
+
+        PopupDatePicker.IsOpen = false;
+        UpdateSelectedDateTriggerLabel();
+
+        if (IsViewingToday)
+        {
+            if (_latestSnapshot != null)
+                RenderTodayView(_latestSnapshot);
+        }
+        else
+        {
+            ReloadSelectedPeriodData();
+            RenderPeriodView();
+        }
+    }
+
+    private void SelectCalendarDay(DateTime day)
+    {
+        DateTime today = ParseTodayDate(_aggregator.CurrentDate);
+        if (day.Date == today)
+        {
+            SelectDateRange(DateRangeKind.Today);
+        }
+        else
+        {
+            SelectDateRange(DateRangeKind.SingleDay, day.Date);
+        }
     }
 
     private static DateTime ParseTodayDate(string dateStr)
@@ -452,14 +634,14 @@ public partial class MainWindow : Window
         DateTime today = ParseTodayDate(_aggregator.CurrentDate);
         string todayStr = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-        return _selectedOption.Kind switch
+        return _selectedKind switch
         {
             DateRangeKind.Today => (todayStr, todayStr),
             DateRangeKind.Last7Days => ($"{today.AddDays(-6):yyyy-MM-dd} ~ {todayStr}", $"最近一周_{todayStr}"),
             DateRangeKind.Last30Days => ($"{today.AddDays(-29):yyyy-MM-dd} ~ {todayStr}", $"最近一个月_{todayStr}"),
-            DateRangeKind.SingleDay when _selectedOption.TargetDate.HasValue => (
-                _selectedOption.TargetDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                _selectedOption.TargetDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
+            DateRangeKind.SingleDay when _selectedSingleDate.HasValue => (
+                _selectedSingleDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                _selectedSingleDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
             _ => (todayStr, todayStr)
         };
     }
@@ -495,24 +677,28 @@ public partial class MainWindow : Window
         string pidTag;
         DailyTrafficFile? liveToday = null;
 
-        switch (_selectedOption.Kind)
+        string periodKey;
+        switch (_selectedKind)
         {
             case DateRangeKind.Last7Days:
                 startDate = today.AddDays(-6);
                 endDate = today;
                 pidTag = "近 7 天";
+                periodKey = "last7";
                 liveToday = _aggregator.CreateTodaySnapshotReadOnly();
                 break;
             case DateRangeKind.Last30Days:
                 startDate = today.AddDays(-29);
                 endDate = today;
                 pidTag = "近 30 天";
+                periodKey = "last30";
                 liveToday = _aggregator.CreateTodaySnapshotReadOnly();
                 break;
-            case DateRangeKind.SingleDay when _selectedOption.TargetDate.HasValue:
-                startDate = _selectedOption.TargetDate.Value.Date;
+            case DateRangeKind.SingleDay when _selectedSingleDate.HasValue:
+                startDate = _selectedSingleDate.Value.Date;
                 endDate = startDate;
                 pidTag = "历史";
+                periodKey = $"day:{startDate:yyyy-MM-dd}";
                 break;
             default:
                 _cachedPeriodItems = new List<TrafficDisplayItem>();
@@ -533,7 +719,7 @@ public partial class MainWindow : Window
             totalDown += app.DownloadBytes;
             items.Add(new TrafficDisplayItem
             {
-                RowKey = $"period:{_selectedOption.Key}:{app.AppKey}",
+                RowKey = $"period:{periodKey}:{app.AppKey}",
                 AppKey = app.AppKey,
                 Pid = null,
                 PidLabel = pidTag,
@@ -555,12 +741,12 @@ public partial class MainWindow : Window
 
     private void RenderPeriodView()
     {
-        string prefix = _selectedOption.Kind switch
+        string prefix = _selectedKind switch
         {
             DateRangeKind.Last7Days => "近 7 天",
             DateRangeKind.Last30Days => "近 30 天",
-            DateRangeKind.SingleDay when _selectedOption.TargetDate.HasValue =>
-                _selectedOption.TargetDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            DateRangeKind.SingleDay when _selectedSingleDate.HasValue =>
+                _selectedSingleDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             _ => "所选周期"
         };
 
@@ -569,7 +755,7 @@ public partial class MainWindow : Window
         TxtPeriodTotalUp.Text = $"{prefix}上行 {ByteFormatter.FormatBytes(_cachedPeriodTotalUp)}";
         TxtPeriodTotalDown.Text = $"{prefix}下行 {ByteFormatter.FormatBytes(_cachedPeriodTotalDown)}";
         TxtPeriodGrandTotal.Text = ByteFormatter.FormatBytes(_cachedPeriodTotalUp + _cachedPeriodTotalDown);
-        TxtActiveSummary.Text = _selectedOption.Kind is DateRangeKind.Last7Days or DateRangeKind.Last30Days
+        TxtActiveSummary.Text = _selectedKind is DateRangeKind.Last7Days or DateRangeKind.Last30Days
             ? $"{prefix}（共 {_cachedPeriodDaysWithData} 天有记录）· {_cachedPeriodItems.Count} 个软件"
             : $"{prefix} 历史账单 · 共 {_cachedPeriodItems.Count} 个软件产生流量";
 
@@ -789,7 +975,7 @@ public partial class MainWindow : Window
         }
         else if (!IsViewingToday)
         {
-            TxtEmptyTitle.Text = $"{_selectedOption.Label} 暂无记录";
+            TxtEmptyTitle.Text = $"{TxtSelectedDateLabel.Text} 暂无记录";
             TxtEmptySubTitle.Text = "该时间范围内未记录到任何软件流量";
         }
         else if (_monitor.State == MonitorState.RequiresAdmin)
@@ -860,32 +1046,44 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnDateSelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void OnDatePickerPopupOpened(object? sender, EventArgs e)
     {
-        if (_suppressUiEvents || CmbDateSelector.SelectedItem is not DateOption opt)
-            return;
+        DateTime today = ParseTodayDate(_aggregator.CurrentDate);
+        _datesWithData = _storage.GetDatesWithData(today.AddDays(-29), today.AddDays(-1));
 
-        // 兜底保护：若通过键盘等途径落到不可选项，自动恢复到之前有效选项
-        if (!opt.IsSelectable)
-        {
-            _suppressUiEvents = true;
-            CmbDateSelector.SelectedItem = _selectedOption;
-            _suppressUiEvents = false;
-            return;
-        }
+        DateTime focusDate = _selectedKind == DateRangeKind.SingleDay && _selectedSingleDate.HasValue
+            ? _selectedSingleDate.Value
+            : today;
+        _calendarDisplayMonth = new DateTime(focusDate.Year, focusDate.Month, 1);
 
-        _selectedOption = opt;
+        RenderCalendarPopup();
+    }
 
-        if (IsViewingToday)
-        {
-            if (_latestSnapshot != null)
-                RenderTodayView(_latestSnapshot);
-        }
-        else
-        {
-            ReloadSelectedPeriodData();
-            RenderPeriodView();
-        }
+    private void OnPresetTodayClick(object sender, RoutedEventArgs e)
+    {
+        SelectDateRange(DateRangeKind.Today);
+    }
+
+    private void OnPresetLast7Click(object sender, RoutedEventArgs e)
+    {
+        SelectDateRange(DateRangeKind.Last7Days);
+    }
+
+    private void OnPresetLast30Click(object sender, RoutedEventArgs e)
+    {
+        SelectDateRange(DateRangeKind.Last30Days);
+    }
+
+    private void OnPrevMonthClick(object sender, RoutedEventArgs e)
+    {
+        _calendarDisplayMonth = _calendarDisplayMonth.AddMonths(-1);
+        RenderCalendarPopup();
+    }
+
+    private void OnNextMonthClick(object sender, RoutedEventArgs e)
+    {
+        _calendarDisplayMonth = _calendarDisplayMonth.AddMonths(1);
+        RenderCalendarPopup();
     }
 
     private void OnSearchTextChanged(object sender, TextChangedEventArgs e)

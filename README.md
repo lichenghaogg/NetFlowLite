@@ -1,10 +1,10 @@
 # NetFlowLite — 极简 Windows 软件流量监控器
 
-`NetFlowLite` 是一款面向 Windows 10 (1903+) / Windows 11 (x64) 的极简软件上行/下行流量监控工具。无需安装 .NET 8、无需安装任何第三方网卡驱动（无需 Npcap/WinPcap）、零外部 NuGet 依赖，基于系统原生自带的 **.NET Framework 4.8** 与 Windows 内核 **ETW（Event Tracing for Windows）**，编译产出仅约 **125 KB** 单文件，拷贝到任意现代 Windows 电脑即可直接运行。
+`NetFlowLite` 是一款面向 Windows 10 (1903+) / Windows 11 (x64) 的极简软件上行/下行流量监控工具。无需安装 .NET 8、无需安装任何第三方网卡驱动（无需 Npcap/WinPcap）、零外部 NuGet 依赖，基于系统原生自带的 **.NET Framework 4.8** 与 Windows 内核 **ETW（Event Tracing for Windows）**，编译产出仅约 **130 KB** 单文件，拷贝到任意现代 Windows 电脑即可直接运行。
 
 ## 核心特性
 
-- **真正免装环境（约 125 KB 单文件）**：目标框架采用 Windows 10 (1903+) / Windows 11 出厂自带的 `.NET Framework 4.8`，零第三方 NuGet 包，无需额外安装 `.NET 8` 或任何运行时。
+- **真正免装环境（约 130 KB 单文件）**：目标框架采用 Windows 10 (1903+) / Windows 11 出厂自带的 `.NET Framework 4.8`，零第三方 NuGet 包，无需额外安装 `.NET 8` 或任何运行时。
 - **极致低占用启动与后台架构**：开机 `--minimized` 静默启动时延迟加载主窗口 XAML，异步单次查询自启状态、零轮询单实例等待、托盘隐身时跳过列表构造与空闲进程系统调用，且仅在产生新流量变化时按需落盘（零空闲写盘）。
 - **现代深色遥测界面**：统一 Obsidian Slate 深色主题、极简隐形轨道细滚动条、自适应列宽、顶部 45 秒实时上行/下行波形面积图、今日上下行占比条、单行流量占比微进度条与 Fluent 风格滑动开关。
 - **零驱动内核采集**：使用 Windows 独立 System Logger 会话（`EVENT_TRACE_SYSTEM_LOGGER_MODE` + `EVENT_TRACE_FLAG_NETWORK_TCPIP`），同时支持 IPv4/IPv6 的 TCP 与 UDP 收发统计，不与资源监视器等系统工具冲突。
@@ -13,7 +13,7 @@
 - **实时与历史按日统计**：
   - 实时显示各进程/软件的实时上行、实时下行、今日累计上行、累计下行与总计；
   - 每 30 秒在有新流量变化时自动落盘（空闲不写盘），并在退出或关机时立即保存，按天存储至 `%LocalAppData%\NetFlowLite\data\YYYY-MM-DD.json`；
-  - 支持顶部下拉切换**今日**、**最近一周（近 7 天）**、**最近一个月（近 30 天）**以及**最近一个月内的任意一天**（无流量记录的日期自动置灰并禁用选择），并支持一键导出当前周期的 UTF-8 BOM 格式 CSV（Excel 直接打开无乱码）。
+  - 支持顶部现代深色日历弹窗切换**今日**、**最近一周（近 7 天）**、**最近一个月（近 30 天）**，以及按月网格点选**最近一个月内的任意一天**（无流量记录、超期或未来日期自动置灰禁用），并支持一键导出当前周期的 UTF-8 BOM 格式 CSV（Excel 直接打开无乱码）。
 - **轻量过滤与实用交互**：
   - 支持“隐藏无流量”、“搜索软件名/进程名/路径”、“合并同名多进程（如浏览器子进程）”切换；
   - 点击任意列头可升降序排序；双击或右键软件行可直达 `.exe` 所在目录或复制路径。
@@ -30,7 +30,7 @@
 # 调试构建
 dotnet build -c Debug
 
-# 发布构建（产物位于 bin\Release\net48\NetFlowLite.exe，仅约 125 KB，可直接单独拷贝到其他电脑运行）
+# 发布构建（产物位于 bin\Release\net48\NetFlowLite.exe，仅约 130 KB，可直接单独拷贝到其他电脑运行）
 dotnet build -c Release
 ```
 
