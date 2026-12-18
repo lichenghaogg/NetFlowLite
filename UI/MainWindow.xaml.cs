@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -439,6 +440,7 @@ public partial class MainWindow : Window
     public bool HasActiveDialog { get; private set; }
 
     public event Action<bool>? AutoStartToggled;
+    public event Action? OpenAlertHistoryRequested;
     public event Action? OpenSettingsRequested;
     public event Action? RestartAsAdminRequested;
 
@@ -452,6 +454,7 @@ public partial class MainWindow : Window
         EtwNetworkMonitor monitor,
         IconService iconService,
         bool initialAutoStartEnabled,
+        int initialUnreadAlertCount = 0,
         MainWindowViewState? initialViewState = null)
     {
         InitializeComponent();
@@ -498,6 +501,7 @@ public partial class MainWindow : Window
         _suppressUiEvents = false;
 
         UpdateSelectedDateTriggerLabel();
+        UpdateUnreadAlertCount(initialUnreadAlertCount);
         RefreshDateSelectorAsync();
         UpdateMonitorBanner(force: true);
     }
@@ -608,6 +612,19 @@ public partial class MainWindow : Window
     public void SetFooterHint(string text)
     {
         TxtFooterHint.Text = text;
+    }
+
+    public void UpdateUnreadAlertCount(int count)
+    {
+        if (count <= 0)
+        {
+            BadgeUnreadAlerts.Visibility = Visibility.Collapsed;
+            TxtUnreadAlertCount.Text = "0";
+            return;
+        }
+
+        TxtUnreadAlertCount.Text = count > 99 ? "99+" : count.ToString(CultureInfo.InvariantCulture);
+        BadgeUnreadAlerts.Visibility = Visibility.Visible;
     }
 
     public void UpdateMonitorBanner(bool force = false)
@@ -1736,6 +1753,16 @@ public partial class MainWindow : Window
         RefreshFilteredListOnly();
     }
 
+    private void OnColumnGripperDragDelta(object sender, DragDeltaEventArgs e)
+    {
+        if (sender is not Thumb { TemplatedParent: GridViewColumnHeader { Column: GridViewColumn column } header })
+            return;
+
+        double currentWidth = double.IsNaN(column.Width) ? header.ActualWidth : column.Width;
+        column.Width = Math.Max(48.0, Math.Round(currentWidth + e.HorizontalChange));
+        e.Handled = true;
+    }
+
     private void OnAutoStartCheckClick(object sender, RoutedEventArgs e)
     {
         if (_suppressUiEvents)
@@ -1753,6 +1780,11 @@ public partial class MainWindow : Window
     private void OnExportCsvClick(object sender, RoutedEventArgs e)
     {
         ExportCurrentViewCsv();
+    }
+
+    private void OnOpenAlertHistoryClick(object sender, RoutedEventArgs e)
+    {
+        OpenAlertHistoryRequested?.Invoke();
     }
 
     private void OnOpenSettingsClick(object sender, RoutedEventArgs e)

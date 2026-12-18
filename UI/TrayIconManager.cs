@@ -15,8 +15,10 @@ public sealed class TrayIconManager : IDisposable
     private readonly ToolStripMenuItem _autoStartMenuItem;
     private readonly Icon _appIcon;
     private string _lastTooltipText = string.Empty;
+    private bool _lastBalloonIsAlert;
 
     public event Action? ToggleMainWindowRequested;
+    public event Action? OpenAlertHistoryRequested;
     public event Action? OpenSettingsRequested;
     public event Action? ExportCsvRequested;
     public event Action? OpenDataFolderRequested;
@@ -38,6 +40,9 @@ public sealed class TrayIconManager : IDisposable
         var showItem = new ToolStripMenuItem("显示 / 隐藏主窗口");
         showItem.Click += (_, _) => ToggleMainWindowRequested?.Invoke();
 
+        var alertHistoryItem = new ToolStripMenuItem("告警记录...");
+        alertHistoryItem.Click += (_, _) => OpenAlertHistoryRequested?.Invoke();
+
         var settingsItem = new ToolStripMenuItem("告警与偏好设置...");
         settingsItem.Click += (_, _) => OpenSettingsRequested?.Invoke();
 
@@ -58,6 +63,7 @@ public sealed class TrayIconManager : IDisposable
 
         menu.Items.Add(showItem);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(alertHistoryItem);
         menu.Items.Add(settingsItem);
         menu.Items.Add(exportItem);
         menu.Items.Add(_autoStartMenuItem);
@@ -78,6 +84,14 @@ public sealed class TrayIconManager : IDisposable
             if (e.Button == MouseButtons.Left)
             {
                 ToggleMainWindowRequested?.Invoke();
+            }
+        };
+
+        _notifyIcon.BalloonTipClicked += (_, _) =>
+        {
+            if (_lastBalloonIsAlert)
+            {
+                OpenAlertHistoryRequested?.Invoke();
             }
         };
     }
@@ -105,8 +119,9 @@ public sealed class TrayIconManager : IDisposable
         _autoStartMenuItem.Checked = enabled;
     }
 
-    public void ShowAlertBalloon(string title, string message, bool isWarning)
+    public void ShowAlertBalloon(string title, string message, bool isWarning, bool isAlert = false)
     {
+        _lastBalloonIsAlert = isAlert;
         _notifyIcon.ShowBalloonTip(
             4500,
             title,

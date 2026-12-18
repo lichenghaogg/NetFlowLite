@@ -7,7 +7,7 @@
         Title="NetFlowLite — 软件流量监控"
         Width="1040"
         Height="680"
-        MinWidth="840"
+        MinWidth="880"
         MinHeight="520"
         WindowStartupLocation="CenterScreen"
         Background="#0D1017"
@@ -326,11 +326,13 @@
                                 <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                                   VerticalAlignment="Center"/>
                             </Border>
-                            <Thumb x:Name="PART_HeaderGripper"
+                            <!-- 避免使用 PART_HeaderGripper 触发 WPF 内置 SplitCursor 写 %TEMP%\WPF 临时文件导致权限异常 -->
+                            <Thumb x:Name="HeaderResizeGripper"
                                    HorizontalAlignment="Right"
                                    Margin="0,8,-4,8"
                                    Width="8"
-                                   Cursor="SizeWE">
+                                   Cursor="SizeWE"
+                                   DragDelta="OnColumnGripperDragDelta">
                                 <Thumb.Template>
                                     <ControlTemplate TargetType="Thumb">
                                         <Border Background="Transparent">
@@ -347,7 +349,7 @@
                             </Trigger>
                             <Trigger Property="Role" Value="Padding">
                                 <Setter Property="Cursor" Value="Arrow"/>
-                                <Setter TargetName="PART_HeaderGripper" Property="Visibility" Value="Collapsed"/>
+                                <Setter TargetName="HeaderResizeGripper" Property="Visibility" Value="Collapsed"/>
                                 <Setter TargetName="Bd" Property="Background" Value="Transparent"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
@@ -596,16 +598,16 @@
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="230"/>
+                        <ColumnDefinition Width="*" MinWidth="150" MaxWidth="230"/>
                         <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*" MinWidth="8"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
                     <!-- 日期选择器（触发按钮 + 现代深色日历弹窗） -->
                     <Grid Grid.Column="0" Margin="0,0,10,0">
                         <ToggleButton x:Name="BtnDatePicker"
-                                      Width="196"
+                                      Width="184"
                                       Height="32"
                                       Style="{StaticResource DatePickerTriggerStyle}">
                             <TextBlock x:Name="TxtSelectedDateLabel"
@@ -727,7 +729,7 @@
                     </Grid>
 
                     <!-- 带放大镜与一键清空按钮的搜索框 -->
-                    <Grid Grid.Column="1" Margin="0,0,14,0">
+                    <Grid Grid.Column="1" Margin="0,0,12,0">
                         <TextBox x:Name="TxtSearch"
                                  Height="32"
                                  Padding="28,5,26,5"
@@ -769,7 +771,7 @@
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                         <CheckBox x:Name="ChkHideZero"
                                   Content="隐藏无流量"
-                                  Margin="0,0,16,0"
+                                  Margin="0,0,12,0"
                                   Checked="OnFilterOptionChanged"
                                   Unchecked="OnFilterOptionChanged"/>
                         <CheckBox x:Name="ChkMergeSameApp"
@@ -790,6 +792,36 @@
                                       StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
                                       VerticalAlignment="Center" Margin="0,0,6,0"/>
                                 <TextBlock Text="导出 CSV" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Height="32"
+                                Margin="0,0,8,0"
+                                Style="{StaticResource DarkButtonStyle}"
+                                ToolTip="查看历史异常高网速与大流量告警记录"
+                                Click="OnOpenAlertHistoryClick">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="M 6,1.2 A 3.4,3.4 0 0 1 9.4,4.6 L 9.4,8.2 L 10.8,9.8 L 1.2,9.8 L 2.6,8.2 L 2.6,4.6 A 3.4,3.4 0 0 1 6,1.2 Z M 4.7,11 A 1.4,1.4 0 0 0 7.3,11"
+                                      Stroke="#F59E0B" StrokeThickness="1.3"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                      VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="告警记录" VerticalAlignment="Center"/>
+                                <Border x:Name="BadgeUnreadAlerts"
+                                        Visibility="Collapsed"
+                                        Background="#D97706"
+                                        CornerRadius="8"
+                                        MinWidth="16"
+                                        Height="16"
+                                        Padding="4,0"
+                                        Margin="6,0,0,0"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="TxtUnreadAlertCount"
+                                               Text="0"
+                                               Foreground="#FFFFFF"
+                                               FontSize="10.5"
+                                               FontWeight="SemiBold"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"/>
+                                </Border>
                             </StackPanel>
                         </Button>
                         <Button Height="32"

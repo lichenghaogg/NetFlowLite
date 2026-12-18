@@ -91,9 +91,9 @@ public sealed class AppSettings
     [DataMember]
     public double UploadSpeedAlertMBps { get; set; } = 2.0;
 
-    /// <summary>单软件下行速率提醒阈值（MB/s，0 表示关闭）。</summary>
+    /// <summary>单软件下行速率提醒阈值（MB/s，0 表示关闭，默认关闭）。</summary>
     [DataMember]
-    public double DownloadSpeedAlertMBps { get; set; } = 10.0;
+    public double DownloadSpeedAlertMBps { get; set; } = 0.0;
 
     /// <summary>单软件今日累计流量提醒阈值（GB，0 表示关闭）。</summary>
     [DataMember]
@@ -115,9 +115,68 @@ public sealed class AppSettings
         IgnoreLoopback = true;
         EnableAlerts = true;
         UploadSpeedAlertMBps = 2.0;
-        DownloadSpeedAlertMBps = 10.0;
+        DownloadSpeedAlertMBps = 0.0;
         DailyTotalAlertGB = 2.0;
         SpeedAlertSustainedSeconds = 3;
         AlertCooldownMinutes = 5;
+    }
+}
+
+/// <summary>
+/// 单条异常流量告警历史记录。
+/// </summary>
+[DataContract]
+public sealed class AlertRecord
+{
+    [DataMember]
+    public DateTime TimestampUtc { get; set; }
+
+    /// <summary>告警分类：UploadSpeed / DownloadSpeed / DailyTotal。</summary>
+    [DataMember]
+    public string Category { get; set; } = string.Empty;
+
+    [DataMember]
+    public string Title { get; set; } = string.Empty;
+
+    [DataMember]
+    public string Message { get; set; } = string.Empty;
+
+    [DataMember]
+    public string DisplayName { get; set; } = string.Empty;
+
+    [DataMember]
+    public string ProcessName { get; set; } = string.Empty;
+
+    [DataMember]
+    public string ExecutablePath { get; set; } = string.Empty;
+
+    [DataMember]
+    public bool IsWarning { get; set; }
+
+    [OnDeserializing]
+    private void OnDeserializing(StreamingContext context)
+    {
+        Category = string.Empty;
+        Title = string.Empty;
+        Message = string.Empty;
+        DisplayName = string.Empty;
+        ProcessName = string.Empty;
+        ExecutablePath = string.Empty;
+    }
+}
+
+/// <summary>
+/// 告警历史持久化文件模型（alerts.json）。
+/// </summary>
+[DataContract]
+public sealed class AlertHistoryFile
+{
+    [DataMember]
+    public List<AlertRecord> Records { get; set; } = new();
+
+    [OnDeserializing]
+    private void OnDeserializing(StreamingContext context)
+    {
+        Records = new List<AlertRecord>();
     }
 }

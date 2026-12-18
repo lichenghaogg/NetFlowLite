@@ -20,6 +20,7 @@ public sealed class StorageService
 {
     private const uint MOVEFILE_REPLACE_EXISTING = 0x1;
     private const int MaxPastCacheDays = 64;
+    private const int MaxAlertHistoryRecords = 200;
 
     private static readonly DataContractJsonSerializerSettings JsonSettings = new()
     {
@@ -29,6 +30,7 @@ public sealed class StorageService
 
     private static readonly DataContractJsonSerializer SettingsSerializer = new(typeof(AppSettings), JsonSettings);
     private static readonly DataContractJsonSerializer DailyFileSerializer = new(typeof(DailyTrafficFile), JsonSettings);
+    private static readonly DataContractJsonSerializer AlertHistorySerializer = new(typeof(AlertHistoryFile), JsonSettings);
 
     private static readonly char[] CsvSpecialChars = { ',', '"', '\n', '\r' };
 
@@ -38,6 +40,7 @@ public sealed class StorageService
     private readonly string _rootDir;
     private readonly string _dataDir;
     private readonly string _settingsPath;
+    private readonly string _alertsPath;
     private readonly object _writeLock = new();
 
     // 仅缓存严格早于今日（已不可变）的日期文件与有效数据标记，避免重复读盘和反序列化
@@ -55,6 +58,7 @@ public sealed class StorageService
             : customRootDir!;
         _dataDir = Path.Combine(_rootDir, "data");
         _settingsPath = Path.Combine(_rootDir, "settings.json");
+        _alertsPath = Path.Combine(_rootDir, "alerts.json");
 
         Directory.CreateDirectory(_rootDir);
         Directory.CreateDirectory(_dataDir);
@@ -97,6 +101,78 @@ public sealed class StorageService
                 // 忽略瞬时文件占用
             }
         }
+    }
+
+    public List<AlertRecord> LoadAlertHistory()
+    {
+        lock (_writeLock)
+        {
+            return LoadAlertHistoryUnlocked();
+        }
+    }
+
+    public void AppendAlertRecord(AlertRecord record)
+    {
+        lock (_writeLock)
+        {
+            try
+            {
+                var records = LoadAlertHistoryUnlocked();
+                records.Insert(0, record);
+                if (records.Count > MaxAlertHistoryRecords)
+                {
+                    records.RemoveRange(MaxAlertHistoryRecords, records.Count - MaxAlertHistoryRecords);
+                }
+
+                WriteJsonAtomic(_alertsPath, new AlertHistoryFile { Records = records }, AlertHistorySerializer);
+            }
+            catch
+            {
+                // 忽略瞬时文件占用
+            }
+        }
+    }
+
+    public void ClearAlertHistory()
+    {
+        lock (_writeLock)
+        {
+            try
+            {
+                WriteJsonAtomic(_alertsPath, new AlertHistoryFile(), AlertHistorySerializer);
+            }
+            catch
+            {
+                // 忽略瞬时文件占用
+            }
+        }
+    }
+
+    private List<AlertRecord> LoadAlertHistoryUnlocked()
+    {
+        try
+        {
+            if (File.Exists(_alertsPath))
+            {
+                var history = DeserializeJsonFromFile<AlertHistoryFile>(_alertsPath, AlertHistorySerializer);
+                if (history?.Records != null)
+                {
+                    var cleaned = new List<AlertRecord>(history.Records.Count);
+                    for (int i = 0; i < history.Records.Count; i++)
+                    {
+                        if (history.Records[i] != null)
+                            cleaned.Add(history.Records[i]);
+                    }
+                    return cleaned;
+                }
+            }
+        }
+        catch
+        {
+            // 告警历史文件损坏时回退为空列表
+        }
+
+        return new List<AlertRecord>();
     }
 
     public DailyTrafficFile? LoadDaily(string date)

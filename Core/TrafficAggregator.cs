@@ -4,7 +4,28 @@ using NetFlowLite.Models;
 
 namespace NetFlowLite.Core;
 
-public sealed record TrafficAlertEvent(string Title, string Message, bool IsWarning);
+public sealed record TrafficAlertEvent(
+    DateTime TimestampUtc,
+    string Category,
+    string Title,
+    string Message,
+    string DisplayName,
+    string ProcessName,
+    string ExecutablePath,
+    bool IsWarning)
+{
+    public AlertRecord ToRecord() => new()
+    {
+        TimestampUtc = TimestampUtc,
+        Category = Category,
+        Title = Title,
+        Message = Message,
+        DisplayName = DisplayName,
+        ProcessName = ProcessName,
+        ExecutablePath = ExecutablePath,
+        IsWarning = IsWarning
+    };
+}
 
 public sealed class TrafficDisplayItem
 {
@@ -547,8 +568,13 @@ public sealed class TrafficAggregator
                     tracker.SustainedUploadSeconds = 0;
                     alerts ??= new List<TrafficAlertEvent>(2);
                     alerts.Add(new TrafficAlertEvent(
+                        nowUtc,
+                        "UploadSpeed",
                         "高上行流量提醒",
                         $"{entry.DisplayName} 当前上行达 {Services.ByteFormatter.FormatSpeed(upBps)}（阈值 {settings.UploadSpeedAlertMBps:0.##} MB/s）",
+                        entry.DisplayName,
+                        entry.ProcessName,
+                        entry.ExecutablePath,
                         true));
                 }
             }
@@ -571,8 +597,13 @@ public sealed class TrafficAggregator
                     tracker.SustainedDownloadSeconds = 0;
                     alerts ??= new List<TrafficAlertEvent>(2);
                     alerts.Add(new TrafficAlertEvent(
+                        nowUtc,
+                        "DownloadSpeed",
                         "高下行流量提醒",
                         $"{entry.DisplayName} 当前下行达 {Services.ByteFormatter.FormatSpeed(downBps)}（阈值 {settings.DownloadSpeedAlertMBps:0.##} MB/s）",
+                        entry.DisplayName,
+                        entry.ProcessName,
+                        entry.ExecutablePath,
                         false));
                 }
             }
@@ -588,8 +619,13 @@ public sealed class TrafficAggregator
             tracker.DailyTotalAlerted = true;
             alerts ??= new List<TrafficAlertEvent>(2);
             alerts.Add(new TrafficAlertEvent(
+                nowUtc,
+                "DailyTotal",
                 "单日累计大流量提醒",
                 $"{entry.DisplayName} 今日累计流量已达 {Services.ByteFormatter.FormatBytes(entry.TotalBytes)}（↑{Services.ByteFormatter.FormatBytes(entry.UploadBytes)} / ↓{Services.ByteFormatter.FormatBytes(entry.DownloadBytes)}）",
+                entry.DisplayName,
+                entry.ProcessName,
+                entry.ExecutablePath,
                 true));
         }
     }

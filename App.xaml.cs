@@ -38,6 +38,7 @@ public partial class App : System.Windows.Application
     private IconService? _iconService;
     private TrayIconManager? _trayManager;
     private MainWindow? _mainWindow;
+    private AlertHistoryWindow? _alertHistoryWindow;
     private MainWindowViewState? _savedMainWindowState;
     private DispatcherTimer? _windowDisposeTimer;
     private DispatcherTimer? _memoryTrimTimer;
@@ -47,6 +48,7 @@ public partial class App : System.Windows.Application
     private int _uiDispatchScheduled;
     private int _autoStartBusy;
     private int _activeModalDialogCount;
+    private int _unreadAlertCount;
     private LiveTrafficSnapshot? _pendingUiSnapshot;
     private int _saveCountdownSeconds = 30;
     private volatile bool _isMainWindowActive;
@@ -102,10 +104,29 @@ public partial class App : System.Windows.Application
         _aggregator.DayRolledOver += (_, rolledFile) => _storage.SaveDaily(rolledFile);
         _aggregator.AlertTriggered += alert =>
         {
-            if (!_isShuttingDown)
+            if (_isShuttingDown)
+                return;
+
+            var record = alert.ToRecord();
+            _storage.AppendAlertRecord(record);
+
+            Dispatcher.BeginInvoke(new Action(() =>
             {
-                Dispatcher.BeginInvoke(new Action(() => _trayManager?.ShowAlertBalloon(alert.Title, alert.Message, alert.IsWarning)));
-            }
+                if (_isShuttingDown)
+                    return;
+
+                _trayManager?.ShowAlertBalloon(alert.Title, alert.Message, alert.IsWarning, isAlert: true);
+
+                if (_alertHistoryWindow is { IsVisible: true })
+                {
+                    _alertHistoryWindow.PrependRecord(record);
+                }
+                else
+                {
+                    _unreadAlertCount++;
+                    _mainWindow?.UpdateUnreadAlertCount(_unreadAlertCount);
+                }
+            }));
         };
 
         // 启动原生 ETW 内核网络流量监控（直接绑定批量写入方法组，零额外委托包装）
@@ -115,6 +136,7 @@ public partial class App : System.Windows.Application
         // 初始化系统托盘（开机静默启动时不预先创建 MainWindow，大幅节省启动耗时与常驻内存）
         _trayManager = new TrayIconManager();
         _trayManager.ToggleMainWindowRequested += ToggleMainWindow;
+        _trayManager.OpenAlertHistoryRequested += OpenAlertHistoryWindow;
         _trayManager.OpenSettingsRequested += OpenSettingsDialog;
         _trayManager.ExportCsvRequested += HandleTrayExportCsv;
         _trayManager.AutoStartToggled += HandleAutoStartToggle;
@@ -194,8 +216,10 @@ public partial class App : System.Windows.Application
             _monitor!,
             GetOrCreateIconService(),
             _autoStartEnabled,
+            _unreadAlertCount,
             _savedMainWindowState);
         win.AutoStartToggled += HandleAutoStartToggle;
+        win.OpenAlertHistoryRequested += OpenAlertHistoryWindow;
         win.OpenSettingsRequested += OpenSettingsDialog;
         win.RestartAsAdminRequested += HandleRestartAsAdmin;
         win.IsVisibleChanged += OnMainWindowIsVisibleChanged;
@@ -251,6 +275,7 @@ public partial class App : System.Windows.Application
     private void DetachMainWindowHandlers(MainWindow win)
     {
         win.AutoStartToggled -= HandleAutoStartToggle;
+        win.OpenAlertHistoryRequested -= OpenAlertHistoryWindow;
         win.OpenSettingsRequested -= OpenSettingsDialog;
         win.RestartAsAdminRequested -= HandleRestartAsAdmin;
         win.IsVisibleChanged -= OnMainWindowIsVisibleChanged;
@@ -330,7 +355,7 @@ public partial class App : System.Windows.Application
     {
         _memoryTrimTimer?.Stop();
 
-        if (_isShuttingDown || _mainWindow != null || _activeModalDialogCount > 0)
+        if (_isShuttingDown || _mainWindow != null || _alertHistoryWindow != null || _activeModalDialogCount > 0)
             return;
 
         try
@@ -494,15 +519,48 @@ public partial class App : System.Windows.Application
         }
     }
 
+    private void OpenAlertHistoryWindow()
+    {
+        if (_storage == null || _isShuttingDown)
+            return;
+
+        _unreadAlertCount = 0;
+        _mainWindow?.UpdateUnreadAlertCount(0);
+
+        if (_alertHistoryWindow != null)
+        {
+            _alertHistoryWindow.ShowAndActivate();
+            return;
+        }
+
+        var win = new AlertHistoryWindow(_storage, GetOrCreateIconService().AppWindowIcon);
+        win.OpenSettingsRequested += OpenSettingsDialog;
+        win.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_alertHistoryWindow, win))
+            {
+                win.OpenSettingsRequested -= OpenSettingsDialog;
+                _alertHistoryWindow = null;
+            }
+        };
+
+        _alertHistoryWindow = win;
+        win.ShowAndActivate();
+    }
+
     private void OpenSettingsDialog()
     {
         if (_settings == null || _storage == null)
             return;
 
-        var owner = _mainWindow is { IsVisible: true } ? _mainWindow : null;
+        Window? owner = _alertHistoryWindow is { IsVisible: true, IsActive: true }
+            ? _alertHistoryWindow
+            : (_mainWindow is { IsVisible: true } ? _mainWindow : (_alertHistoryWindow is { IsVisible: true } ? _alertHistoryWindow : null));
+
         var dlg = new AlertSettingsWindow(_settings, GetOrCreateIconService().AppWindowIcon)
         {
-            Owner = owner
+            Owner = owner,
+            WindowStartupLocation = owner != null ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen
         };
 
         _activeModalDialogCount++;
@@ -664,6 +722,11 @@ public partial class App : System.Windows.Application
     private void ShutdownGracefully()
     {
         PersistAndCleanup();
+        if (_alertHistoryWindow != null)
+        {
+            _alertHistoryWindow.Close();
+            _alertHistoryWindow = null;
+        }
         if (_mainWindow != null)
         {
             _mainWindow.AllowRealClose = true;
