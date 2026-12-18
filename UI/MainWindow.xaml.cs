@@ -342,6 +342,7 @@ public partial class MainWindow : Window
     private static readonly SolidColorBrush PresetIdleBg = CreateFrozenBrush(28, 37, 56);
     private static readonly SolidColorBrush PresetIdleBorder = CreateFrozenBrush(40, 53, 78);
     private static readonly SolidColorBrush PresetIdleFg = CreateFrozenBrush(203, 213, 225);
+    private static readonly PointCollection EmptyPoints = CreateFrozenEmptyPoints();
 
     // 静态无闭包排序比较器，彻底消除 FilterAndSort 中的 LINQ 迭代器与闭包堆分配
     private static readonly Comparison<TrafficDisplayItem> CmpDefaultLive = (a, b) =>
@@ -513,6 +514,13 @@ public partial class MainWindow : Window
         var brush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(a, r, g, b));
         brush.Freeze();
         return brush;
+    }
+
+    private static PointCollection CreateFrozenEmptyPoints()
+    {
+        var points = new PointCollection(0);
+        points.Freeze();
+        return points;
     }
 
     private void EnableDarkTitleBar()
@@ -1292,10 +1300,11 @@ public partial class MainWindow : Window
 
     private void ClearSparklines()
     {
-        PolyUpLine.Points.Clear();
-        PolyUpArea.Points.Clear();
-        PolyDownLine.Points.Clear();
-        PolyDownArea.Points.Clear();
+        // RenderSingleSparkline 会冻结 PointCollection，不可原地调用 .Clear()，改用共享的冻结空集合替换（零分配且线程/冻结安全）
+        PolyUpLine.Points = EmptyPoints;
+        PolyUpArea.Points = EmptyPoints;
+        PolyDownLine.Points = EmptyPoints;
+        PolyDownArea.Points = EmptyPoints;
         _upSparkWasAllZero = false;
         _downSparkWasAllZero = false;
     }
