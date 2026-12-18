@@ -14,19 +14,35 @@ public enum MonitorState
 /// <summary>
 /// 基于 Windows 原生 ETW (System Logger 模式) 的零驱动内核网络流量采集器。
 /// 支持 IPv4 / IPv6 的 TCP 与 UDP 上下行字节统计，精确到进程 PID。
+/// 消费线程内采用 Buffer 级本地批量累加，大幅减少高带宽下的并发查表与原子总线锁开销。
 /// </summary>
 public sealed class EtwNetworkMonitor : IDisposable
 {
     private const string SessionName = "NetFlowLite-Kernel-Net-Session";
     private static readonly Guid SessionGuid = new("d87d3c61-9b14-4d28-9f5c-618a74c2e109");
+    private const int BatchFlushEventThreshold = 512;
+    private const int BatchDictTrimThreshold = 128;
 
-    private readonly Action<int, bool, long> _onTraffic;
+    private sealed class BatchBucket
+    {
+        public long Upload;
+        public long Download;
+    }
+
+    private readonly Action<int, long, long> _onTrafficBatch;
     private volatile bool _ignoreLoopback;
 
     private ulong _sessionHandle;
     private ulong _traceHandle = EtwNative.INVALID_PROCESSTRACE_HANDLE;
     private Thread? _processThread;
     private volatile bool _stopRequested;
+    private long _eventsLostCount;
+
+    // 以下批量累加状态仅由单一 ETW 消费线程访问，无需加锁与原子指令
+    private readonly Dictionary<int, BatchBucket> _localBatch = new(32);
+    private int _lastBatchPid = -1;
+    private BatchBucket? _lastBatchBucket;
+    private int _pendingEventCount;
 
     // 必须保持委托强引用，防止在非托管回调期间被 GC 回收
     private EtwNative.EventRecordCallback? _eventCallback;
@@ -34,10 +50,11 @@ public sealed class EtwNetworkMonitor : IDisposable
 
     public MonitorState State { get; private set; } = MonitorState.Stopped;
     public string StatusMessage { get; private set; } = "未启动";
+    public long EventsLostCount => Interlocked.Read(ref _eventsLostCount);
 
-    public EtwNetworkMonitor(Action<int, bool, long> onTraffic, bool ignoreLoopback)
+    public EtwNetworkMonitor(Action<int, long, long> onTrafficBatch, bool ignoreLoopback)
     {
-        _onTraffic = onTraffic;
+        _onTrafficBatch = onTrafficBatch;
         _ignoreLoopback = ignoreLoopback;
 
         // 启动前验证 x64 结构体精确尺寸，防止任何平台偏移错误
@@ -60,6 +77,10 @@ public sealed class EtwNetworkMonitor : IDisposable
             return true;
 
         _stopRequested = false;
+        _localBatch.Clear();
+        _lastBatchPid = -1;
+        _lastBatchBucket = null;
+        _pendingEventCount = 0;
 
         // 先尝试清理上次可能异常退出的残留会话
         StopExistingSession();
@@ -82,9 +103,9 @@ public sealed class EtwNetworkMonitor : IDisposable
                     ClientContext = 1, // QPC 高精度时钟
                     Flags = EtwNative.WNODE_FLAG_TRACED_GUID
                 },
-                BufferSize = 64,       // 每缓冲区 64 KB
+                BufferSize = 128,      // 每缓冲区 128 KB，降低高带宽突发下的切页频率
                 MinimumBuffers = 8,
-                MaximumBuffers = 64,
+                MaximumBuffers = 128,  // 上限 16 MB，防止高速下载遇 GC 停顿时丢事件
                 FlushTimer = 1,        // 每 1 秒强制刷新实时事件，保证界面响应顺滑
                 LogFileMode = EtwNative.EVENT_TRACE_REAL_TIME_MODE | EtwNative.EVENT_TRACE_SYSTEM_LOGGER_MODE,
                 EnableFlags = EtwNative.EVENT_TRACE_FLAG_NETWORK_TCPIP,
@@ -170,6 +191,8 @@ public sealed class EtwNetworkMonitor : IDisposable
         {
             ulong[] handles = { _traceHandle };
             uint status = EtwNative.ProcessTrace(handles, 1, IntPtr.Zero, IntPtr.Zero);
+            FlushLocalBatch();
+
             if (!_stopRequested &&
                 status != EtwNative.ERROR_SUCCESS &&
                 status != EtwNative.ERROR_CANCELLED &&
@@ -181,6 +204,7 @@ public sealed class EtwNetworkMonitor : IDisposable
         }
         catch (Exception ex)
         {
+            FlushLocalBatch();
             if (!_stopRequested)
             {
                 State = MonitorState.Error;
@@ -191,6 +215,13 @@ public sealed class EtwNetworkMonitor : IDisposable
 
     private uint HandleBufferCallback(ref EtwNative.EVENT_TRACE_LOGFILEW logFile)
     {
+        FlushLocalBatch();
+
+        if (logFile.EventsLost > 0)
+        {
+            Interlocked.Exchange(ref _eventsLostCount, logFile.EventsLost);
+        }
+
         return _stopRequested ? 0u : 1u;
     }
 
@@ -199,10 +230,7 @@ public sealed class EtwNetworkMonitor : IDisposable
         if (_stopRequested)
             return;
 
-        Guid providerId = record.EventHeader.ProviderId;
-        if (providerId != EtwNative.TcpIpGuid && providerId != EtwNative.UdpIpGuid)
-            return;
-
+        // 先检查单字节 Opcode，快速剪枝 Connect/Disconnect/Retransmit 等大量非收发控制事件，再做 16 字节 Guid 对比
         byte opcode = record.EventHeader.EventDescriptor.Opcode;
         bool isUpload;
         bool isIpv6;
@@ -228,6 +256,10 @@ public sealed class EtwNetworkMonitor : IDisposable
             default:
                 return;
         }
+
+        Guid providerId = record.EventHeader.ProviderId;
+        if (providerId != EtwNative.TcpIpGuid && providerId != EtwNative.UdpIpGuid)
+            return;
 
         if (record.UserData == IntPtr.Zero || record.UserDataLength < 8)
             return;
@@ -255,7 +287,60 @@ public sealed class EtwNetworkMonitor : IDisposable
             }
         }
 
-        _onTraffic(pid, isUpload, size);
+        // 单槽最近 PID 缓存 + 线程本地非原子累加，减少高带宽下的哈希查表与总线锁竞争
+        BatchBucket? bucket;
+        if (pid == _lastBatchPid && _lastBatchBucket != null)
+        {
+            bucket = _lastBatchBucket;
+        }
+        else
+        {
+            if (!_localBatch.TryGetValue(pid, out bucket))
+            {
+                bucket = new BatchBucket();
+                _localBatch[pid] = bucket;
+            }
+            _lastBatchPid = pid;
+            _lastBatchBucket = bucket;
+        }
+
+        if (isUpload)
+            bucket.Upload += size;
+        else
+            bucket.Download += size;
+
+        if (++_pendingEventCount >= BatchFlushEventThreshold)
+        {
+            FlushLocalBatch();
+        }
+    }
+
+    private void FlushLocalBatch()
+    {
+        if (_pendingEventCount == 0)
+            return;
+
+        _pendingEventCount = 0;
+
+        foreach (var kv in _localBatch)
+        {
+            var bucket = kv.Value;
+            long up = bucket.Upload;
+            long down = bucket.Download;
+            if (up > 0 || down > 0)
+            {
+                bucket.Upload = 0;
+                bucket.Download = 0;
+                _onTrafficBatch(kv.Key, up, down);
+            }
+        }
+
+        if (_localBatch.Count > BatchDictTrimThreshold)
+        {
+            _localBatch.Clear();
+            _lastBatchPid = -1;
+            _lastBatchBucket = null;
+        }
     }
 
     private static unsafe bool IsIpv6Loopback(byte* addr)

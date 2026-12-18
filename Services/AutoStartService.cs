@@ -134,9 +134,17 @@ public static class AutoStartService
             if (proc == null)
                 return (-1, "无法启动 schtasks.exe");
 
+            // 并行读取 StandardError 与 StandardOutput，避免输出缓冲区满时发生父子进程死锁
+            var stderrTask = Task.Run(() => proc.StandardError.ReadToEnd());
             string stdout = proc.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit(5000);
+            bool exited = proc.WaitForExit(5000);
+            string stderr = stderrTask.Wait(1000) ? stderrTask.Result : string.Empty;
+
+            if (!exited)
+            {
+                try { proc.Kill(); } catch { }
+                return (-1, "schtasks.exe 执行超时");
+            }
 
             string combined = string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim();
             return (proc.ExitCode, combined);

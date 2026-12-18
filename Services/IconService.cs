@@ -10,14 +10,25 @@ using System.Windows.Media.Imaging;
 namespace NetFlowLite.Services;
 
 /// <summary>
-/// 提取可执行文件关联图标并缓存为跨线程安全的冻结 WPF ImageSource。
+/// 提取可执行文件关联图标并缓存为跨线程安全的冻结 WPF ImageSource：
+/// - 先查内存缓存（零 File.Exists 同步系统调用），命中立即返回；
+/// - 未命中时立即返回默认图标并在后台线程池异步提取、负缓存并回调刷新，绝不阻塞 UI 线程；
+/// - 限制缓存上限防止 7x24 长期运行无限增长。
 /// </summary>
 public sealed class IconService
 {
+    private const int MaxIconCacheSize = 512;
+
     private readonly ConcurrentDictionary<string, ImageSource> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _pendingPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly ImageSource _defaultIcon;
 
     public ImageSource AppWindowIcon { get; }
+
+    /// <summary>
+    /// 当后台异步提取完成一个有效图标时触发（参数：可执行文件路径、冻结后的 ImageSource）。
+    /// </summary>
+    public event Action<string, ImageSource>? IconLoaded;
 
     [DllImport("gdi32.dll", SetLastError = true)]
     private static extern bool DeleteObject(IntPtr hObject);
@@ -30,39 +41,81 @@ public sealed class IconService
 
     public ImageSource GetIcon(string? executablePath)
     {
-        if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath))
+        if (string.IsNullOrWhiteSpace(executablePath))
             return _defaultIcon;
 
-        return _cache.GetOrAdd(executablePath!, path =>
+        // 严格先查内存缓存，彻底消除 UI 刷新路径上的 File.Exists 磁盘元数据系统调用
+        if (_cache.TryGetValue(executablePath!, out var cached))
+            return cached;
+
+        ScheduleIconLoad(executablePath!);
+        return _defaultIcon;
+    }
+
+    private void ScheduleIconLoad(string executablePath)
+    {
+        if (!_pendingPaths.TryAdd(executablePath, 0))
+            return;
+
+        ThreadPool.QueueUserWorkItem(static state =>
         {
+            var (self, path) = ((IconService, string))state!;
             try
             {
-                using Icon? icon = Icon.ExtractAssociatedIcon(path);
-                if (icon == null)
-                    return _defaultIcon;
+                ImageSource extracted = self.ExtractIconFromDisk(path);
 
-                using Bitmap bmp = icon.ToBitmap();
-                IntPtr hBitmap = bmp.GetHbitmap();
-                try
+                if (self._cache.Count >= MaxIconCacheSize)
                 {
-                    var source = Imaging.CreateBitmapSourceFromHBitmap(
-                        hBitmap,
-                        IntPtr.Zero,
-                        Int32Rect.Empty,
-                        BitmapSizeOptions.FromWidthAndHeight(20, 20));
-                    source.Freeze();
-                    return source;
+                    self._cache.Clear();
                 }
-                finally
+
+                self._cache[path] = extracted;
+
+                if (!ReferenceEquals(extracted, self._defaultIcon))
                 {
-                    DeleteObject(hBitmap);
+                    self.IconLoaded?.Invoke(path, extracted);
                 }
             }
-            catch
+            finally
             {
-                return _defaultIcon;
+                self._pendingPaths.TryRemove(path, out _);
             }
-        });
+        }, (this, executablePath));
+    }
+
+    private ImageSource ExtractIconFromDisk(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+                return _defaultIcon;
+
+            using Icon? icon = Icon.ExtractAssociatedIcon(path);
+            if (icon == null)
+                return _defaultIcon;
+
+            using Bitmap bmp = icon.ToBitmap();
+            IntPtr hBitmap = bmp.GetHbitmap();
+            try
+            {
+                // 解码为 32x32 冻结位图，在 100%~200% DPI 下显示为 16x16 均保持整倍清晰缩放
+                var source = Imaging.CreateBitmapSourceFromHBitmap(
+                    hBitmap,
+                    IntPtr.Zero,
+                    Int32Rect.Empty,
+                    BitmapSizeOptions.FromWidthAndHeight(32, 32));
+                source.Freeze();
+                return source;
+            }
+            finally
+            {
+                DeleteObject(hBitmap);
+            }
+        }
+        catch
+        {
+            return _defaultIcon;
+        }
     }
 
     private static ImageSource CreateFallbackIcon()

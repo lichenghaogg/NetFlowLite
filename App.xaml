@@ -1,24 +1,27 @@
 <Application x:Class="NetFlowLite.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             mc:Ignorable="po"
              ShutdownMode="OnExplicitShutdown">
     <Application.Resources>
-        <!-- 基础色彩体系（Obsidian Slate Dark） -->
-        <SolidColorBrush x:Key="AppBgBrush" Color="#0D1017"/>
-        <SolidColorBrush x:Key="SurfaceBrush" Color="#141923"/>
-        <SolidColorBrush x:Key="SurfaceAltBrush" Color="#181F2C"/>
-        <SolidColorBrush x:Key="ControlBgBrush" Color="#1A2130"/>
-        <SolidColorBrush x:Key="ControlHoverBrush" Color="#232C40"/>
-        <SolidColorBrush x:Key="ControlPressedBrush" Color="#151B28"/>
-        <SolidColorBrush x:Key="BorderSubtleBrush" Color="#21293A"/>
-        <SolidColorBrush x:Key="BorderStrongBrush" Color="#313D56"/>
-        <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F1F5F9"/>
-        <SolidColorBrush x:Key="TextSecondaryBrush" Color="#94A3B8"/>
-        <SolidColorBrush x:Key="TextMutedBrush" Color="#64748B"/>
-        <SolidColorBrush x:Key="AccentAmberBrush" Color="#F59E0B"/>
-        <SolidColorBrush x:Key="AccentCyanBrush" Color="#38BDF8"/>
-        <SolidColorBrush x:Key="AccentBlueBrush" Color="#2563EB"/>
-        <SolidColorBrush x:Key="AccentGreenBrush" Color="#22C55E"/>
+        <!-- 基础色彩体系（Obsidian Slate Dark，全部冻结避免 Freezable 变更追踪开销） -->
+        <SolidColorBrush x:Key="AppBgBrush" Color="#0D1017" po:Freeze="True"/>
+        <SolidColorBrush x:Key="SurfaceBrush" Color="#141923" po:Freeze="True"/>
+        <SolidColorBrush x:Key="SurfaceAltBrush" Color="#181F2C" po:Freeze="True"/>
+        <SolidColorBrush x:Key="ControlBgBrush" Color="#1A2130" po:Freeze="True"/>
+        <SolidColorBrush x:Key="ControlHoverBrush" Color="#232C40" po:Freeze="True"/>
+        <SolidColorBrush x:Key="ControlPressedBrush" Color="#151B28" po:Freeze="True"/>
+        <SolidColorBrush x:Key="BorderSubtleBrush" Color="#21293A" po:Freeze="True"/>
+        <SolidColorBrush x:Key="BorderStrongBrush" Color="#313D56" po:Freeze="True"/>
+        <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F1F5F9" po:Freeze="True"/>
+        <SolidColorBrush x:Key="TextSecondaryBrush" Color="#94A3B8" po:Freeze="True"/>
+        <SolidColorBrush x:Key="TextMutedBrush" Color="#64748B" po:Freeze="True"/>
+        <SolidColorBrush x:Key="AccentAmberBrush" Color="#F59E0B" po:Freeze="True"/>
+        <SolidColorBrush x:Key="AccentCyanBrush" Color="#38BDF8" po:Freeze="True"/>
+        <SolidColorBrush x:Key="AccentBlueBrush" Color="#2563EB" po:Freeze="True"/>
+        <SolidColorBrush x:Key="AccentGreenBrush" Color="#22C55E" po:Freeze="True"/>
 
         <!-- 极简现代细长深色滚动条（无箭头按钮、透明轨道、胶囊滑块） -->
         <Style x:Key="SlimScrollBarThumbStyle" TargetType="Thumb">
@@ -406,16 +409,22 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ContextMenu">
-                        <Border Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8"
-                                Padding="{TemplateBinding Padding}">
-                            <Border.Effect>
-                                <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.45" Color="#000000"/>
-                            </Border.Effect>
-                            <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
-                        </Border>
+                        <Grid Margin="6,2,10,10">
+                            <!-- 仅对无子元素底板施加阴影，避免整棵菜单文字视觉树被离屏光栅化 -->
+                            <Border Background="{TemplateBinding Background}"
+                                    CornerRadius="8">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="14" ShadowDepth="4" Opacity="0.45" Color="#000000"/>
+                                </Border.Effect>
+                            </Border>
+                            <Border Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="8"
+                                    Padding="{TemplateBinding Padding}">
+                                <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                            </Border>
+                        </Grid>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -460,16 +469,21 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ToolTip">
-                        <Border Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="6"
-                                Padding="{TemplateBinding Padding}">
-                            <Border.Effect>
-                                <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.4" Color="#000000"/>
-                            </Border.Effect>
-                            <ContentPresenter/>
-                        </Border>
+                        <Grid Margin="4,2,8,8">
+                            <Border Background="{TemplateBinding Background}"
+                                    CornerRadius="6">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.4" Color="#000000"/>
+                                </Border.Effect>
+                            </Border>
+                            <Border Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="6"
+                                    Padding="{TemplateBinding Padding}">
+                                <ContentPresenter/>
+                            </Border>
+                        </Grid>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>

@@ -9,6 +9,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using NetFlowLite.Core;
 using NetFlowLite.Models;
 using NetFlowLite.Services;
@@ -25,35 +26,67 @@ public sealed class TrafficRowViewModel : INotifyPropertyChanged
     private static readonly SolidColorBrush ActiveDownBrush = CreateFrozenBrush(56, 189, 248);
     private static readonly SolidColorBrush ZeroSpeedBrush = CreateFrozenBrush(78, 90, 110);
 
+    // 静态缓存 PropertyChangedEventArgs，消除每秒刷新时的事件参数堆分配与全属性 string.Empty 广播
+    private static readonly PropertyChangedEventArgs IconArgs = new(nameof(Icon));
+    private static readonly PropertyChangedEventArgs ShareBarWidthArgs = new(nameof(ShareBarWidth));
+    private static readonly PropertyChangedEventArgs DisplayNameArgs = new(nameof(DisplayName));
+    private static readonly PropertyChangedEventArgs SubTitleArgs = new(nameof(SubTitle));
+    private static readonly PropertyChangedEventArgs TooltipPathArgs = new(nameof(TooltipPath));
+    private static readonly PropertyChangedEventArgs PidLabelArgs = new(nameof(PidLabel));
+    private static readonly PropertyChangedEventArgs UploadSpeedTextArgs = new(nameof(UploadSpeedText));
+    private static readonly PropertyChangedEventArgs DownloadSpeedTextArgs = new(nameof(DownloadSpeedText));
+    private static readonly PropertyChangedEventArgs PeriodUploadTextArgs = new(nameof(PeriodUploadText));
+    private static readonly PropertyChangedEventArgs PeriodDownloadTextArgs = new(nameof(PeriodDownloadText));
+    private static readonly PropertyChangedEventArgs PeriodTotalTextArgs = new(nameof(PeriodTotalText));
+    private static readonly PropertyChangedEventArgs ActiveDotVisibilityArgs = new(nameof(ActiveDotVisibility));
+    private static readonly PropertyChangedEventArgs NameBrushArgs = new(nameof(NameBrush));
+    private static readonly PropertyChangedEventArgs UploadSpeedWeightArgs = new(nameof(UploadSpeedWeight));
+    private static readonly PropertyChangedEventArgs UploadSpeedBrushArgs = new(nameof(UploadSpeedBrush));
+    private static readonly PropertyChangedEventArgs DownloadSpeedWeightArgs = new(nameof(DownloadSpeedWeight));
+    private static readonly PropertyChangedEventArgs DownloadSpeedBrushArgs = new(nameof(DownloadSpeedBrush));
+
     private TrafficDisplayItem _source;
+    private ImageSource _icon;
     private double _shareBarWidth;
+
+    private string _subTitle;
+    private string _tooltipPath;
+    private string _uploadSpeedText;
+    private string _downloadSpeedText;
+    private string _periodUploadText;
+    private string _periodDownloadText;
+    private string _periodTotalText;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public TrafficRowViewModel(TrafficDisplayItem source, ImageSource icon, double trafficShareRatio)
     {
         _source = source;
-        Icon = icon;
+        _icon = icon;
         _shareBarWidth = ComputeShareBarWidth(source.PeriodTotalBytes, trafficShareRatio);
+
+        _subTitle = ComputeSubTitle(source);
+        _tooltipPath = ComputeTooltipPath(source);
+        _uploadSpeedText = source.UploadSpeedBps > 0 ? ByteFormatter.FormatSpeed(source.UploadSpeedBps) : "—";
+        _downloadSpeedText = source.DownloadSpeedBps > 0 ? ByteFormatter.FormatSpeed(source.DownloadSpeedBps) : "—";
+        _periodUploadText = ByteFormatter.FormatBytes(source.PeriodUploadBytes);
+        _periodDownloadText = ByteFormatter.FormatBytes(source.PeriodDownloadBytes);
+        _periodTotalText = ByteFormatter.FormatBytes(source.PeriodTotalBytes);
     }
 
     public TrafficDisplayItem Source => _source;
-    public ImageSource Icon { get; }
+    public ImageSource Icon => _icon;
     public double ShareBarWidth => _shareBarWidth;
 
     public string DisplayName => _source.DisplayName;
-    public string SubTitle => string.Equals(_source.DisplayName, _source.ProcessName, StringComparison.OrdinalIgnoreCase)
-        ? (string.IsNullOrEmpty(_source.ExecutablePath) ? "系统进程" : Path.GetFileName(_source.ExecutablePath))
-        : _source.ProcessName;
-    public string TooltipPath => string.IsNullOrWhiteSpace(_source.ExecutablePath)
-        ? $"{_source.DisplayName} ({_source.ProcessName})"
-        : _source.ExecutablePath;
+    public string SubTitle => _subTitle;
+    public string TooltipPath => _tooltipPath;
     public string PidLabel => _source.PidLabel;
-    public string UploadSpeedText => _source.UploadSpeedBps > 0 ? ByteFormatter.FormatSpeed(_source.UploadSpeedBps) : "—";
-    public string DownloadSpeedText => _source.DownloadSpeedBps > 0 ? ByteFormatter.FormatSpeed(_source.DownloadSpeedBps) : "—";
-    public string PeriodUploadText => ByteFormatter.FormatBytes(_source.PeriodUploadBytes);
-    public string PeriodDownloadText => ByteFormatter.FormatBytes(_source.PeriodDownloadBytes);
-    public string PeriodTotalText => ByteFormatter.FormatBytes(_source.PeriodTotalBytes);
+    public string UploadSpeedText => _uploadSpeedText;
+    public string DownloadSpeedText => _downloadSpeedText;
+    public string PeriodUploadText => _periodUploadText;
+    public string PeriodDownloadText => _periodDownloadText;
+    public string PeriodTotalText => _periodTotalText;
 
     public Visibility ActiveDotVisibility => _source.IsActiveNow ? Visibility.Visible : Visibility.Collapsed;
     public FontWeight UploadSpeedWeight => _source.UploadSpeedBps > 0 ? FontWeights.SemiBold : FontWeights.Normal;
@@ -63,30 +96,170 @@ public sealed class TrafficRowViewModel : INotifyPropertyChanged
     public System.Windows.Media.Brush UploadSpeedBrush => _source.UploadSpeedBps > 0 ? ActiveUpBrush : ZeroSpeedBrush;
     public System.Windows.Media.Brush DownloadSpeedBrush => _source.DownloadSpeedBps > 0 ? ActiveDownBrush : ZeroSpeedBrush;
 
+    public void UpdateIcon(ImageSource icon)
+    {
+        if (ReferenceEquals(_icon, icon))
+            return;
+
+        _icon = icon;
+        PropertyChanged?.Invoke(this, IconArgs);
+    }
+
     /// <summary>
-    /// 原地更新数据字段，仅在数值确实变化时通知界面，避免整表重建带来的闪烁与 GC 分配。
+    /// 精细化原地更新：仅对真正发生变化的绑定属性发送精准 PropertyChanged 通知，避免全属性重求值。
     /// </summary>
     public void Update(TrafficDisplayItem next, double trafficShareRatio)
     {
         var prev = _source;
         double nextShareWidth = ComputeShareBarWidth(next.PeriodTotalBytes, trafficShareRatio);
 
-        bool changed =
-            prev.UploadSpeedBps != next.UploadSpeedBps ||
-            prev.DownloadSpeedBps != next.DownloadSpeedBps ||
-            prev.PeriodUploadBytes != next.PeriodUploadBytes ||
-            prev.PeriodDownloadBytes != next.PeriodDownloadBytes ||
-            Math.Abs(_shareBarWidth - nextShareWidth) > 0.2 ||
-            !string.Equals(prev.PidLabel, next.PidLabel, StringComparison.Ordinal) ||
-            !string.Equals(prev.DisplayName, next.DisplayName, StringComparison.Ordinal);
+        bool prevActive = prev.IsActiveNow;
+        bool nextActive = next.IsActiveNow;
+        bool prevHasUp = prev.UploadSpeedBps > 0;
+        bool nextHasUp = next.UploadSpeedBps > 0;
+        bool prevHasDown = prev.DownloadSpeedBps > 0;
+        bool nextHasDown = next.DownloadSpeedBps > 0;
+
+        bool upSpeedChanged = prev.UploadSpeedBps != next.UploadSpeedBps;
+        bool downSpeedChanged = prev.DownloadSpeedBps != next.DownloadSpeedBps;
+        bool periodUpChanged = prev.PeriodUploadBytes != next.PeriodUploadBytes;
+        bool periodDownChanged = prev.PeriodDownloadBytes != next.PeriodDownloadBytes;
+        bool periodTotalChanged = prev.PeriodTotalBytes != next.PeriodTotalBytes;
+        bool shareChanged = Math.Abs(_shareBarWidth - nextShareWidth) > 0.2;
+        bool pidLabelChanged = !string.Equals(prev.PidLabel, next.PidLabel, StringComparison.Ordinal);
+        bool nameChanged = !string.Equals(prev.DisplayName, next.DisplayName, StringComparison.Ordinal);
+        bool pathChanged = !string.Equals(prev.ExecutablePath, next.ExecutablePath, StringComparison.Ordinal);
 
         _source = next;
-        _shareBarWidth = nextShareWidth;
+        if (shareChanged)
+            _shareBarWidth = nextShareWidth;
 
-        if (changed)
+        var handler = PropertyChanged;
+        if (handler == null)
         {
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
+            if (upSpeedChanged)
+                _uploadSpeedText = nextHasUp ? ByteFormatter.FormatSpeed(next.UploadSpeedBps) : "—";
+            if (downSpeedChanged)
+                _downloadSpeedText = nextHasDown ? ByteFormatter.FormatSpeed(next.DownloadSpeedBps) : "—";
+            if (periodUpChanged)
+                _periodUploadText = ByteFormatter.FormatBytes(next.PeriodUploadBytes);
+            if (periodDownChanged)
+                _periodDownloadText = ByteFormatter.FormatBytes(next.PeriodDownloadBytes);
+            if (periodTotalChanged)
+                _periodTotalText = ByteFormatter.FormatBytes(next.PeriodTotalBytes);
+            if (nameChanged || pathChanged)
+            {
+                _subTitle = ComputeSubTitle(next);
+                _tooltipPath = ComputeTooltipPath(next);
+            }
+            return;
         }
+
+        if (upSpeedChanged)
+        {
+            string formatted = nextHasUp ? ByteFormatter.FormatSpeed(next.UploadSpeedBps) : "—";
+            if (!string.Equals(_uploadSpeedText, formatted, StringComparison.Ordinal))
+            {
+                _uploadSpeedText = formatted;
+                handler(this, UploadSpeedTextArgs);
+            }
+            if (prevHasUp != nextHasUp)
+            {
+                handler(this, UploadSpeedWeightArgs);
+                handler(this, UploadSpeedBrushArgs);
+            }
+        }
+
+        if (downSpeedChanged)
+        {
+            string formatted = nextHasDown ? ByteFormatter.FormatSpeed(next.DownloadSpeedBps) : "—";
+            if (!string.Equals(_downloadSpeedText, formatted, StringComparison.Ordinal))
+            {
+                _downloadSpeedText = formatted;
+                handler(this, DownloadSpeedTextArgs);
+            }
+            if (prevHasDown != nextHasDown)
+            {
+                handler(this, DownloadSpeedWeightArgs);
+                handler(this, DownloadSpeedBrushArgs);
+            }
+        }
+
+        if (prevActive != nextActive)
+        {
+            handler(this, ActiveDotVisibilityArgs);
+            handler(this, NameBrushArgs);
+        }
+
+        if (periodUpChanged)
+        {
+            string formatted = ByteFormatter.FormatBytes(next.PeriodUploadBytes);
+            if (!string.Equals(_periodUploadText, formatted, StringComparison.Ordinal))
+            {
+                _periodUploadText = formatted;
+                handler(this, PeriodUploadTextArgs);
+            }
+        }
+
+        if (periodDownChanged)
+        {
+            string formatted = ByteFormatter.FormatBytes(next.PeriodDownloadBytes);
+            if (!string.Equals(_periodDownloadText, formatted, StringComparison.Ordinal))
+            {
+                _periodDownloadText = formatted;
+                handler(this, PeriodDownloadTextArgs);
+            }
+        }
+
+        if (periodTotalChanged)
+        {
+            string formatted = ByteFormatter.FormatBytes(next.PeriodTotalBytes);
+            if (!string.Equals(_periodTotalText, formatted, StringComparison.Ordinal))
+            {
+                _periodTotalText = formatted;
+                handler(this, PeriodTotalTextArgs);
+            }
+        }
+
+        if (shareChanged)
+            handler(this, ShareBarWidthArgs);
+
+        if (pidLabelChanged)
+            handler(this, PidLabelArgs);
+
+        if (nameChanged || pathChanged)
+        {
+            if (nameChanged)
+                handler(this, DisplayNameArgs);
+
+            string nextSub = ComputeSubTitle(next);
+            if (!string.Equals(_subTitle, nextSub, StringComparison.Ordinal))
+            {
+                _subTitle = nextSub;
+                handler(this, SubTitleArgs);
+            }
+
+            string nextTooltip = ComputeTooltipPath(next);
+            if (!string.Equals(_tooltipPath, nextTooltip, StringComparison.Ordinal))
+            {
+                _tooltipPath = nextTooltip;
+                handler(this, TooltipPathArgs);
+            }
+        }
+    }
+
+    private static string ComputeSubTitle(TrafficDisplayItem item)
+    {
+        return string.Equals(item.DisplayName, item.ProcessName, StringComparison.OrdinalIgnoreCase)
+            ? (string.IsNullOrEmpty(item.ExecutablePath) ? "系统进程" : Path.GetFileName(item.ExecutablePath))
+            : item.ProcessName;
+    }
+
+    private static string ComputeTooltipPath(TrafficDisplayItem item)
+    {
+        return string.IsNullOrWhiteSpace(item.ExecutablePath)
+            ? $"{item.DisplayName} ({item.ProcessName})"
+            : item.ExecutablePath;
     }
 
     private static double ComputeShareBarWidth(long totalBytes, double ratio)
@@ -115,6 +288,8 @@ public enum DateRangeKind
 
 public partial class MainWindow : Window
 {
+    private const int CalendarPoolSize = 42;
+
     private static readonly string[] ChineseMonths =
     {
         "一月", "二月", "三月", "四月", "五月", "六月",
@@ -156,6 +331,43 @@ public partial class MainWindow : Window
     private static readonly SolidColorBrush PresetIdleBorder = CreateFrozenBrush(40, 53, 78);
     private static readonly SolidColorBrush PresetIdleFg = CreateFrozenBrush(203, 213, 225);
 
+    // 静态无闭包排序比较器，彻底消除 FilterAndSort 中的 LINQ 迭代器与闭包堆分配
+    private static readonly Comparison<TrafficDisplayItem> CmpDefaultLive = (a, b) =>
+    {
+        int c = b.TotalSpeedBps.CompareTo(a.TotalSpeedBps);
+        return c != 0 ? c : b.PeriodTotalBytes.CompareTo(a.PeriodTotalBytes);
+    };
+    private static readonly Comparison<TrafficDisplayItem> CmpNameAsc = (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.DisplayName, b.DisplayName);
+    private static readonly Comparison<TrafficDisplayItem> CmpNameDesc = (a, b) => StringComparer.OrdinalIgnoreCase.Compare(b.DisplayName, a.DisplayName);
+    private static readonly Comparison<TrafficDisplayItem> CmpPidAsc = (a, b) => (a.Pid ?? int.MaxValue).CompareTo(b.Pid ?? int.MaxValue);
+    private static readonly Comparison<TrafficDisplayItem> CmpPidDesc = (a, b) => (b.Pid ?? -1).CompareTo(a.Pid ?? -1);
+    private static readonly Comparison<TrafficDisplayItem> CmpUpSpeedAsc = (a, b) =>
+    {
+        int c = a.UploadSpeedBps.CompareTo(b.UploadSpeedBps);
+        return c != 0 ? c : a.PeriodUploadBytes.CompareTo(b.PeriodUploadBytes);
+    };
+    private static readonly Comparison<TrafficDisplayItem> CmpUpSpeedDesc = (a, b) =>
+    {
+        int c = b.UploadSpeedBps.CompareTo(a.UploadSpeedBps);
+        return c != 0 ? c : b.PeriodUploadBytes.CompareTo(a.PeriodUploadBytes);
+    };
+    private static readonly Comparison<TrafficDisplayItem> CmpDownSpeedAsc = (a, b) =>
+    {
+        int c = a.DownloadSpeedBps.CompareTo(b.DownloadSpeedBps);
+        return c != 0 ? c : a.PeriodDownloadBytes.CompareTo(b.PeriodDownloadBytes);
+    };
+    private static readonly Comparison<TrafficDisplayItem> CmpDownSpeedDesc = (a, b) =>
+    {
+        int c = b.DownloadSpeedBps.CompareTo(a.DownloadSpeedBps);
+        return c != 0 ? c : b.PeriodDownloadBytes.CompareTo(a.PeriodDownloadBytes);
+    };
+    private static readonly Comparison<TrafficDisplayItem> CmpTotalUpAsc = (a, b) => a.PeriodUploadBytes.CompareTo(b.PeriodUploadBytes);
+    private static readonly Comparison<TrafficDisplayItem> CmpTotalUpDesc = (a, b) => b.PeriodUploadBytes.CompareTo(a.PeriodUploadBytes);
+    private static readonly Comparison<TrafficDisplayItem> CmpTotalDownAsc = (a, b) => a.PeriodDownloadBytes.CompareTo(b.PeriodDownloadBytes);
+    private static readonly Comparison<TrafficDisplayItem> CmpTotalDownDesc = (a, b) => b.PeriodDownloadBytes.CompareTo(a.PeriodDownloadBytes);
+    private static readonly Comparison<TrafficDisplayItem> CmpGrandTotalAsc = (a, b) => a.PeriodTotalBytes.CompareTo(b.PeriodTotalBytes);
+    private static readonly Comparison<TrafficDisplayItem> CmpGrandTotalDesc = (a, b) => b.PeriodTotalBytes.CompareTo(a.PeriodTotalBytes);
+
     private readonly AppSettings _settings;
     private readonly StorageService _storage;
     private readonly TrafficAggregator _aggregator;
@@ -163,8 +375,18 @@ public partial class MainWindow : Window
     private readonly IconService _iconService;
 
     private readonly ObservableCollection<TrafficRowViewModel> _rows = new();
+    private readonly Dictionary<string, TrafficRowViewModel> _rowMap = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _targetKeysBuffer = new(StringComparer.Ordinal);
+    private readonly List<TrafficDisplayItem> _filteredBuffer = new(64);
     private readonly long[] _upSparkBuffer = new long[TrafficAggregator.SparklineCapacity];
     private readonly long[] _downSparkBuffer = new long[TrafficAggregator.SparklineCapacity];
+
+    // 日历按钮池（一次创建 42 个复用到关闭，避免翻月/打开重复构造视觉树）
+    private readonly System.Windows.Controls.Button[] _calendarButtons = new System.Windows.Controls.Button[CalendarPoolSize];
+    private readonly DateTime[] _calendarButtonDates = new DateTime[CalendarPoolSize];
+    private bool _calendarButtonsInitialized;
+
+    private readonly DispatcherTimer _searchDebounceTimer;
 
     private LiveTrafficSnapshot? _latestSnapshot;
     private DateRangeKind _selectedKind = DateRangeKind.Today;
@@ -175,7 +397,21 @@ public partial class MainWindow : Window
     private long _cachedPeriodTotalUp;
     private long _cachedPeriodTotalDown;
     private int _cachedPeriodDaysWithData;
+    private int _periodLoadVersion;
+    private int _calendarLoadVersion;
     private bool _suppressUiEvents;
+
+    // 顶部遥测卡片与占比条/波形渲染变更去重缓存
+    private bool _hasRenderedLiveHeader;
+    private long _lastHeaderUpSpeed = -1;
+    private long _lastHeaderDownSpeed = -1;
+    private long _lastHeaderTodayUp = -1;
+    private long _lastHeaderTodayDown = -1;
+    private int _lastHeaderActiveCount = -1;
+    private int _lastHeaderItemCount = -1;
+    private double _lastRatioUpPct = -1;
+    private bool _upSparkWasAllZero;
+    private bool _downSparkWasAllZero;
 
     private bool IsViewingToday => _selectedKind == DateRangeKind.Today;
 
@@ -213,12 +449,25 @@ public partial class MainWindow : Window
         Icon = _iconService.AppWindowIcon;
         LstTraffic.ItemsSource = _rows;
 
+        _iconService.IconLoaded += OnIconLoadedFromBackground;
+
+        _searchDebounceTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(120)
+        };
+        _searchDebounceTimer.Tick += (_, _) =>
+        {
+            _searchDebounceTimer.Stop();
+            RefreshFilteredListOnly();
+        };
+
         SourceInitialized += (_, _) => EnableDarkTitleBar();
         Loaded += (_, _) =>
         {
             AdjustAppNameColumnWidth();
             UpdateColumnHeaderSortIndicators();
-            RenderSparklines();
+            if (IsViewingToday)
+                RenderSparklines();
         };
 
         _suppressUiEvents = true;
@@ -227,7 +476,8 @@ public partial class MainWindow : Window
         ChkAutoStart.IsChecked = initialAutoStartEnabled;
         _suppressUiEvents = false;
 
-        RefreshDateSelector();
+        UpdateSelectedDateTriggerLabel();
+        RefreshDateSelectorAsync();
         UpdateMonitorBanner(force: true);
     }
 
@@ -253,6 +503,21 @@ public partial class MainWindow : Window
         {
             DwmSetWindowAttribute(hwnd, 19, ref dark, sizeof(int));
         }
+    }
+
+    private void OnIconLoadedFromBackground(string executablePath, ImageSource icon)
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                var row = _rows[i];
+                if (string.Equals(row.Source.ExecutablePath, executablePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    row.UpdateIcon(icon);
+                }
+            }
+        }));
     }
 
     public void SetFooterHint(string text)
@@ -309,31 +574,47 @@ public partial class MainWindow : Window
         _suppressUiEvents = false;
     }
 
-    public void RefreshDateSelector()
+    public void RefreshDateSelectorAsync()
     {
         DateTime today = ParseTodayDate(_aggregator.CurrentDate);
         DateTime oldestDay = today.AddDays(-29);
-        _datesWithData = _storage.GetDatesWithData(oldestDay, today.AddDays(-1));
+        int version = Interlocked.Increment(ref _calendarLoadVersion);
 
-        // 若此前选中的单日已滑出近 30 天范围或无数据，自动回退今日
-        if (_selectedKind == DateRangeKind.SingleDay)
-        {
-            if (!_selectedSingleDate.HasValue ||
-                _selectedSingleDate.Value < oldestDay ||
-                _selectedSingleDate.Value >= today ||
-                !_datesWithData.Contains(_selectedSingleDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+        Task.Run(() => _storage.GetDatesWithData(oldestDay, today.AddDays(-1)))
+            .ContinueWith(t =>
             {
-                _selectedKind = DateRangeKind.Today;
-                _selectedSingleDate = null;
-            }
-        }
+                if (!t.IsCompleted || t.IsFaulted)
+                    return;
 
-        UpdateSelectedDateTriggerLabel();
+                var dates = t.Result;
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (version != _calendarLoadVersion)
+                        return;
 
-        if (PopupDatePicker.IsOpen)
-        {
-            RenderCalendarPopup();
-        }
+                    _datesWithData = dates;
+
+                    // 若此前选中的单日已滑出近 30 天范围或无数据，自动回退今日
+                    if (_selectedKind == DateRangeKind.SingleDay)
+                    {
+                        if (!_selectedSingleDate.HasValue ||
+                            _selectedSingleDate.Value < oldestDay ||
+                            _selectedSingleDate.Value >= today ||
+                            !_datesWithData.Contains(_selectedSingleDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+                        {
+                            _selectedKind = DateRangeKind.Today;
+                            _selectedSingleDate = null;
+                        }
+                    }
+
+                    UpdateSelectedDateTriggerLabel();
+
+                    if (PopupDatePicker.IsOpen)
+                    {
+                        RenderCalendarPopup();
+                    }
+                }));
+            });
     }
 
     private void UpdateSelectedDateTriggerLabel()
@@ -352,8 +633,42 @@ public partial class MainWindow : Window
         };
     }
 
+    private void EnsureCalendarButtonsInitialized()
+    {
+        if (_calendarButtonsInitialized)
+            return;
+
+        var dayStyle = (Style)FindResource("CalendarDayButtonStyle");
+        CalendarDaysGrid.Children.Clear();
+
+        for (int i = 0; i < CalendarPoolSize; i++)
+        {
+            var btn = new System.Windows.Controls.Button
+            {
+                Style = dayStyle,
+                CommandParameter = i
+            };
+            btn.Click += OnCalendarDayButtonClick;
+            _calendarButtons[i] = btn;
+            CalendarDaysGrid.Children.Add(btn);
+        }
+
+        _calendarButtonsInitialized = true;
+    }
+
+    private void OnCalendarDayButtonClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button { CommandParameter: int index } &&
+            index >= 0 && index < CalendarPoolSize)
+        {
+            SelectCalendarDay(_calendarButtonDates[index]);
+        }
+    }
+
     private void RenderCalendarPopup()
     {
+        EnsureCalendarButtonsInitialized();
+
         DateTime today = ParseTodayDate(_aggregator.CurrentDate);
         DateTime oldestDay = today.AddDays(-29);
         DateTime minMonth = new(oldestDay.Year, oldestDay.Month, 1);
@@ -374,10 +689,7 @@ public partial class MainWindow : Window
         BtnPrevMonth.IsEnabled = _calendarDisplayMonth > minMonth;
         BtnNextMonth.IsEnabled = _calendarDisplayMonth < maxMonth;
 
-        // 3. 按周一为每周第一天渲染 35 或 42 个日期格
-        CalendarDaysGrid.Children.Clear();
-        var dayStyle = (Style)FindResource("CalendarDayButtonStyle");
-
+        // 3. 复用 42 个池化按钮刷新网格（零控件创建、零闭包委托分配）
         int daysInMonth = DateTime.DaysInMonth(_calendarDisplayMonth.Year, _calendarDisplayMonth.Month);
         int leadingDays = ((int)_calendarDisplayMonth.DayOfWeek + 6) % 7; // Monday=0 ... Sunday=6
         int totalRows = (leadingDays + daysInMonth + 6) / 7;
@@ -386,20 +698,30 @@ public partial class MainWindow : Window
         DateTime gridStart = _calendarDisplayMonth.AddDays(-leadingDays);
         DateTime last7Start = today.AddDays(-6);
 
-        for (int i = 0; i < totalCells; i++)
+        for (int i = 0; i < CalendarPoolSize; i++)
         {
-            DateTime cellDate = gridStart.AddDays(i);
-            bool isCurrentMonth = cellDate.Month == _calendarDisplayMonth.Month && cellDate.Year == _calendarDisplayMonth.Year;
-
-            var btn = new System.Windows.Controls.Button
+            var btn = _calendarButtons[i];
+            if (i >= totalCells)
             {
-                Content = cellDate.Day.ToString(CultureInfo.InvariantCulture),
-                Style = dayStyle
-            };
+                btn.Visibility = Visibility.Collapsed;
+                continue;
+            }
+
+            btn.Visibility = Visibility.Visible;
+            DateTime cellDate = gridStart.AddDays(i);
+            _calendarButtonDates[i] = cellDate;
+            btn.Content = cellDate.Day.ToString(CultureInfo.InvariantCulture);
+
+            // 复位基础属性
+            btn.Background = System.Windows.Media.Brushes.Transparent;
+            btn.BorderBrush = System.Windows.Media.Brushes.Transparent;
+            btn.FontWeight = FontWeights.Normal;
+            btn.ToolTip = null;
+
+            bool isCurrentMonth = cellDate.Month == _calendarDisplayMonth.Month && cellDate.Year == _calendarDisplayMonth.Year;
 
             if (!isCurrentMonth)
             {
-                // 相邻月份补位日期（如参考图中的 30 / 1 2 3）：淡灰不可选
                 btn.IsEnabled = false;
                 btn.Foreground = CalOutOfMonthFg;
                 btn.Tag = "Disabled";
@@ -420,13 +742,12 @@ public partial class MainWindow : Window
 
                 if (isSelected)
                 {
+                    btn.IsEnabled = true;
                     btn.Background = CalSelectedBg;
                     btn.Foreground = CalSelectedFg;
                     btn.FontWeight = FontWeights.Bold;
                     btn.Tag = "Selected";
                     btn.ToolTip = isToday ? $"{dateStr}（今日）" : $"{dateStr}（当前已选）";
-                    DateTime captured = cellDate;
-                    btn.Click += (_, _) => SelectCalendarDay(captured);
                 }
                 else if (!hasData)
                 {
@@ -441,37 +762,32 @@ public partial class MainWindow : Window
                 }
                 else if (isInActiveRange)
                 {
+                    btn.IsEnabled = true;
                     btn.Background = CalRangeBg;
                     btn.BorderBrush = CalRangeBorder;
                     btn.Foreground = CalNormalFg;
                     btn.FontWeight = isToday ? FontWeights.SemiBold : FontWeights.Normal;
                     btn.Tag = "InRange";
                     btn.ToolTip = isToday ? $"{dateStr}（今日，点击切换单日）" : $"{dateStr}（有记录，点击查看当日）";
-                    DateTime captured = cellDate;
-                    btn.Click += (_, _) => SelectCalendarDay(captured);
                 }
                 else if (isToday)
                 {
+                    btn.IsEnabled = true;
                     btn.Background = CalTodayBg;
                     btn.BorderBrush = CalTodayBorder;
                     btn.Foreground = CalNormalFg;
                     btn.FontWeight = FontWeights.SemiBold;
                     btn.Tag = "Normal";
                     btn.ToolTip = $"{dateStr}（今日）";
-                    DateTime captured = cellDate;
-                    btn.Click += (_, _) => SelectCalendarDay(captured);
                 }
                 else
                 {
+                    btn.IsEnabled = true;
                     btn.Foreground = CalNormalFg;
                     btn.Tag = "Normal";
                     btn.ToolTip = $"{dateStr}（有记录，点击查看当日）";
-                    DateTime captured = cellDate;
-                    btn.Click += (_, _) => SelectCalendarDay(captured);
                 }
             }
-
-            CalendarDaysGrid.Children.Add(btn);
         }
     }
 
@@ -503,13 +819,14 @@ public partial class MainWindow : Window
 
         if (IsViewingToday)
         {
+            ResetLiveHeaderCache();
             if (_latestSnapshot != null)
                 RenderTodayView(_latestSnapshot);
         }
         else
         {
-            ReloadSelectedPeriodData();
-            RenderPeriodView();
+            _hasRenderedLiveHeader = false;
+            ReloadSelectedPeriodDataAsync();
         }
     }
 
@@ -547,6 +864,19 @@ public partial class MainWindow : Window
         };
     }
 
+    private void ResetLiveHeaderCache()
+    {
+        _hasRenderedLiveHeader = false;
+        _lastHeaderUpSpeed = -1;
+        _lastHeaderDownSpeed = -1;
+        _lastHeaderTodayUp = -1;
+        _lastHeaderTodayDown = -1;
+        _lastHeaderActiveCount = -1;
+        _lastHeaderItemCount = -1;
+        _upSparkWasAllZero = false;
+        _downSparkWasAllZero = false;
+    }
+
     public void ApplyLiveSnapshot(LiveTrafficSnapshot snapshot)
     {
         bool dateRolled = !string.Equals(_latestSnapshot?.CurrentDate, snapshot.CurrentDate, StringComparison.Ordinal) &&
@@ -555,12 +885,12 @@ public partial class MainWindow : Window
 
         if (dateRolled)
         {
-            RefreshDateSelector();
+            RefreshDateSelectorAsync();
             if (!IsViewingToday)
-                ReloadSelectedPeriodData();
+                ReloadSelectedPeriodDataAsync();
         }
 
-        if (!IsVisible)
+        if (!IsVisible || WindowState == WindowState.Minimized)
             return;
 
         UpdateMonitorBanner();
@@ -592,8 +922,7 @@ public partial class MainWindow : Window
         }
         else if (!IsViewingToday)
         {
-            ReloadSelectedPeriodData();
-            RenderPeriodView();
+            ReloadSelectedPeriodDataAsync();
         }
 
         AdjustAppNameColumnWidth();
@@ -601,7 +930,7 @@ public partial class MainWindow : Window
 
     public void ExportCurrentViewCsv()
     {
-        var items = GetCurrentFilteredItems();
+        var items = GetCurrentFilteredItemsCopy();
         var (periodLabel, fileSuffix) = GetCurrentExportLabels();
         var dialog = new Microsoft.Win32.SaveFileDialog
         {
@@ -648,37 +977,80 @@ public partial class MainWindow : Window
 
     private void RenderTodayView(LiveTrafficSnapshot snapshot)
     {
-        TxtTotalUpSpeed.Text = ByteFormatter.FormatSpeed(snapshot.TotalUploadSpeedBps);
-        TxtTotalDownSpeed.Text = ByteFormatter.FormatSpeed(snapshot.TotalDownloadSpeedBps);
-        TxtPeriodTotalUp.Text = $"今日累计 {ByteFormatter.FormatBytes(snapshot.TodayTotalUploadBytes)}";
-        TxtPeriodTotalDown.Text = $"今日累计 {ByteFormatter.FormatBytes(snapshot.TodayTotalDownloadBytes)}";
-        TxtPeriodGrandTotal.Text = ByteFormatter.FormatBytes(snapshot.TodayTotalUploadBytes + snapshot.TodayTotalDownloadBytes);
-        TxtActiveSummary.Text = $"当前活跃 {snapshot.ActiveProcessCount} 个进程 · 共 {snapshot.Items.Count} 条记录";
+        if (!_hasRenderedLiveHeader || _lastHeaderUpSpeed != snapshot.TotalUploadSpeedBps)
+        {
+            _lastHeaderUpSpeed = snapshot.TotalUploadSpeedBps;
+            TxtTotalUpSpeed.Text = ByteFormatter.FormatSpeed(snapshot.TotalUploadSpeedBps);
+        }
 
-        UpdateRatioBar(snapshot.TodayTotalUploadBytes, snapshot.TodayTotalDownloadBytes);
+        if (!_hasRenderedLiveHeader || _lastHeaderDownSpeed != snapshot.TotalDownloadSpeedBps)
+        {
+            _lastHeaderDownSpeed = snapshot.TotalDownloadSpeedBps;
+            TxtTotalDownSpeed.Text = ByteFormatter.FormatSpeed(snapshot.TotalDownloadSpeedBps);
+        }
+
+        bool todayTotalChanged = !_hasRenderedLiveHeader ||
+                                 _lastHeaderTodayUp != snapshot.TodayTotalUploadBytes ||
+                                 _lastHeaderTodayDown != snapshot.TodayTotalDownloadBytes;
+
+        if (!_hasRenderedLiveHeader || _lastHeaderTodayUp != snapshot.TodayTotalUploadBytes)
+        {
+            _lastHeaderTodayUp = snapshot.TodayTotalUploadBytes;
+            TxtPeriodTotalUp.Text = $"今日累计 {ByteFormatter.FormatBytes(snapshot.TodayTotalUploadBytes)}";
+        }
+
+        if (!_hasRenderedLiveHeader || _lastHeaderTodayDown != snapshot.TodayTotalDownloadBytes)
+        {
+            _lastHeaderTodayDown = snapshot.TodayTotalDownloadBytes;
+            TxtPeriodTotalDown.Text = $"今日累计 {ByteFormatter.FormatBytes(snapshot.TodayTotalDownloadBytes)}";
+        }
+
+        if (todayTotalChanged)
+        {
+            TxtPeriodGrandTotal.Text = ByteFormatter.FormatBytes(snapshot.TodayTotalUploadBytes + snapshot.TodayTotalDownloadBytes);
+            UpdateRatioBar(snapshot.TodayTotalUploadBytes, snapshot.TodayTotalDownloadBytes);
+        }
+
+        if (!_hasRenderedLiveHeader ||
+            _lastHeaderActiveCount != snapshot.ActiveProcessCount ||
+            _lastHeaderItemCount != snapshot.Items.Count)
+        {
+            _lastHeaderActiveCount = snapshot.ActiveProcessCount;
+            _lastHeaderItemCount = snapshot.Items.Count;
+            TxtActiveSummary.Text = $"当前活跃 {snapshot.ActiveProcessCount} 个进程 · 共 {snapshot.Items.Count} 条记录";
+        }
+
+        _hasRenderedLiveHeader = true;
+
         RenderSparklines();
 
         bool speedColumnsHidden = ColUploadSpeed.Width == 0;
-        ColUploadSpeed.Width = 116;
-        ColDownloadSpeed.Width = 116;
         if (speedColumnsHidden)
+        {
+            ColUploadSpeed.Width = 116;
+            ColDownloadSpeed.Width = 116;
             AdjustAppNameColumnWidth();
+        }
 
-        ChkMergeSameApp.IsEnabled = true;
+        if (!ChkMergeSameApp.IsEnabled)
+            ChkMergeSameApp.IsEnabled = true;
 
-        BindItemsToList(FilterAndSort(snapshot.Items, isLive: true));
+        FilterAndSortInto(snapshot.Items, isLive: true, _filteredBuffer);
+        BindItemsToList(_filteredBuffer);
     }
 
-    private void ReloadSelectedPeriodData()
+    private void ReloadSelectedPeriodDataAsync()
     {
         DateTime today = ParseTodayDate(_aggregator.CurrentDate);
+        DateRangeKind kind = _selectedKind;
+        DateTime? singleDate = _selectedSingleDate;
         DateTime startDate;
         DateTime endDate;
         string pidTag;
+        string periodKey;
         DailyTrafficFile? liveToday = null;
 
-        string periodKey;
-        switch (_selectedKind)
+        switch (kind)
         {
             case DateRangeKind.Last7Days:
                 startDate = today.AddDays(-6);
@@ -694,8 +1066,8 @@ public partial class MainWindow : Window
                 periodKey = "last30";
                 liveToday = _aggregator.CreateTodaySnapshotReadOnly();
                 break;
-            case DateRangeKind.SingleDay when _selectedSingleDate.HasValue:
-                startDate = _selectedSingleDate.Value.Date;
+            case DateRangeKind.SingleDay when singleDate.HasValue:
+                startDate = singleDate.Value.Date;
                 endDate = startDate;
                 pidTag = "历史";
                 periodKey = $"day:{startDate:yyyy-MM-dd}";
@@ -705,38 +1077,58 @@ public partial class MainWindow : Window
                 _cachedPeriodTotalUp = 0;
                 _cachedPeriodTotalDown = 0;
                 _cachedPeriodDaysWithData = 0;
+                RenderPeriodView();
                 return;
         }
 
-        var (entries, daysWithData) = _storage.AggregateDateRange(startDate, endDate, liveToday);
-        var items = new List<TrafficDisplayItem>(entries.Count);
-        long totalUp = 0;
-        long totalDown = 0;
+        int version = Interlocked.Increment(ref _periodLoadVersion);
 
-        foreach (var app in entries)
+        Task.Run(() =>
         {
-            totalUp += app.UploadBytes;
-            totalDown += app.DownloadBytes;
-            items.Add(new TrafficDisplayItem
-            {
-                RowKey = $"period:{periodKey}:{app.AppKey}",
-                AppKey = app.AppKey,
-                Pid = null,
-                PidLabel = pidTag,
-                ProcessName = app.ProcessName,
-                DisplayName = app.DisplayName,
-                ExecutablePath = app.ExecutablePath,
-                UploadSpeedBps = 0,
-                DownloadSpeedBps = 0,
-                PeriodUploadBytes = app.UploadBytes,
-                PeriodDownloadBytes = app.DownloadBytes
-            });
-        }
+            var (entries, daysWithData) = _storage.AggregateDateRange(startDate, endDate, liveToday);
+            var items = new List<TrafficDisplayItem>(entries.Count);
+            long totalUp = 0;
+            long totalDown = 0;
 
-        _cachedPeriodItems = items;
-        _cachedPeriodTotalUp = totalUp;
-        _cachedPeriodTotalDown = totalDown;
-        _cachedPeriodDaysWithData = daysWithData;
+            foreach (var app in entries)
+            {
+                totalUp += app.UploadBytes;
+                totalDown += app.DownloadBytes;
+                items.Add(new TrafficDisplayItem
+                {
+                    RowKey = $"period:{periodKey}:{app.AppKey}",
+                    AppKey = app.AppKey,
+                    Pid = null,
+                    PidLabel = pidTag,
+                    ProcessName = app.ProcessName,
+                    DisplayName = app.DisplayName,
+                    ExecutablePath = app.ExecutablePath,
+                    UploadSpeedBps = 0,
+                    DownloadSpeedBps = 0,
+                    PeriodUploadBytes = app.UploadBytes,
+                    PeriodDownloadBytes = app.DownloadBytes
+                });
+            }
+
+            return (items, totalUp, totalDown, daysWithData);
+        }).ContinueWith(t =>
+        {
+            if (!t.IsCompleted || t.IsFaulted)
+                return;
+
+            var (items, totalUp, totalDown, daysWithData) = t.Result;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (version != _periodLoadVersion || IsViewingToday)
+                    return;
+
+                _cachedPeriodItems = items;
+                _cachedPeriodTotalUp = totalUp;
+                _cachedPeriodTotalDown = totalDown;
+                _cachedPeriodDaysWithData = daysWithData;
+                RenderPeriodView();
+            }));
+        });
     }
 
     private void RenderPeriodView()
@@ -762,27 +1154,46 @@ public partial class MainWindow : Window
         UpdateRatioBar(_cachedPeriodTotalUp, _cachedPeriodTotalDown);
         ClearSparklines();
 
-        ColUploadSpeed.Width = 0;
-        ColDownloadSpeed.Width = 0;
-        AdjustAppNameColumnWidth();
+        if (ColUploadSpeed.Width != 0 || ColDownloadSpeed.Width != 0)
+        {
+            ColUploadSpeed.Width = 0;
+            ColDownloadSpeed.Width = 0;
+            AdjustAppNameColumnWidth();
+        }
 
-        ChkMergeSameApp.IsEnabled = false;
+        if (ChkMergeSameApp.IsEnabled)
+            ChkMergeSameApp.IsEnabled = false;
 
-        BindItemsToList(FilterAndSort(_cachedPeriodItems, isLive: false));
+        FilterAndSortInto(_cachedPeriodItems, isLive: false, _filteredBuffer);
+        BindItemsToList(_filteredBuffer);
+    }
+
+    private void RefreshFilteredListOnly()
+    {
+        if (IsViewingToday)
+        {
+            if (_latestSnapshot == null)
+                return;
+            FilterAndSortInto(_latestSnapshot.Items, isLive: true, _filteredBuffer);
+        }
+        else
+        {
+            FilterAndSortInto(_cachedPeriodItems, isLive: false, _filteredBuffer);
+        }
+
+        BindItemsToList(_filteredBuffer);
     }
 
     private void UpdateRatioBar(long upBytes, long downBytes)
     {
         long total = upBytes + downBytes;
-        if (total <= 0)
-        {
-            BarUpRatio.Width = new GridLength(1, GridUnitType.Star);
-            BarDownRatio.Width = new GridLength(1, GridUnitType.Star);
-            return;
-        }
+        double upPct = total <= 0 ? 0.5 : Math.Max(0.03, (double)upBytes / total);
+        double downPct = total <= 0 ? 0.5 : Math.Max(0.03, (double)downBytes / total);
 
-        double upPct = Math.Max(0.03, (double)upBytes / total);
-        double downPct = Math.Max(0.03, (double)downBytes / total);
+        if (_lastRatioUpPct >= 0 && Math.Abs(_lastRatioUpPct - upPct) < 0.002)
+            return;
+
+        _lastRatioUpPct = upPct;
         BarUpRatio.Width = new GridLength(upPct, GridUnitType.Star);
         BarDownRatio.Width = new GridLength(downPct, GridUnitType.Star);
     }
@@ -790,8 +1201,8 @@ public partial class MainWindow : Window
     private void RenderSparklines()
     {
         _aggregator.CopySpeedHistory(_upSparkBuffer, _downSparkBuffer);
-        RenderSingleSparkline(_upSparkBuffer, CanvasUpSparkline, PolyUpLine, PolyUpArea);
-        RenderSingleSparkline(_downSparkBuffer, CanvasDownSparkline, PolyDownLine, PolyDownArea);
+        RenderSingleSparkline(_upSparkBuffer, CanvasUpSparkline, PolyUpLine, PolyUpArea, ref _upSparkWasAllZero);
+        RenderSingleSparkline(_downSparkBuffer, CanvasDownSparkline, PolyDownLine, PolyDownArea, ref _downSparkWasAllZero);
     }
 
     private void ClearSparklines()
@@ -800,25 +1211,35 @@ public partial class MainWindow : Window
         PolyUpArea.Points.Clear();
         PolyDownLine.Points.Clear();
         PolyDownArea.Points.Clear();
+        _upSparkWasAllZero = false;
+        _downSparkWasAllZero = false;
     }
 
     private static void RenderSingleSparkline(
         long[] values,
         Canvas canvas,
         System.Windows.Shapes.Polyline line,
-        System.Windows.Shapes.Polygon area)
+        System.Windows.Shapes.Polygon area,
+        ref bool wasAllZero)
     {
         double width = canvas.Width;
         double height = canvas.Height;
         if (width <= 0 || height <= 0 || values.Length < 2)
             return;
 
-        long maxVal = 1024;
+        long maxRaw = 0;
         for (int i = 0; i < values.Length; i++)
         {
-            if (values[i] > maxVal)
-                maxVal = values[i];
+            if (values[i] > maxRaw)
+                maxRaw = values[i];
         }
+
+        // 连续 45 秒全为 0 且已绘制过平直底线时直接跳过，避免无效 PointCollection 分配与矢量重绘
+        if (maxRaw == 0 && wasAllZero && line.Points.Count > 0)
+            return;
+
+        wasAllZero = maxRaw == 0;
+        long maxVal = maxRaw > 1024 ? maxRaw : 1024;
 
         double topPad = 4.0;
         double bottomPad = 2.0;
@@ -841,65 +1262,91 @@ public partial class MainWindow : Window
 
         areaPoints.Add(new System.Windows.Point(width, height));
 
+        // 冻结 PointCollection，避免 WPF 挂载 Freezable 变更监听并加速渲染通道
+        linePoints.Freeze();
+        areaPoints.Freeze();
+
         line.Points = linePoints;
         area.Points = areaPoints;
     }
 
-    private List<TrafficDisplayItem> GetCurrentFilteredItems()
+    private List<TrafficDisplayItem> GetCurrentFilteredItemsCopy()
     {
+        var copy = new List<TrafficDisplayItem>(64);
         if (IsViewingToday && _latestSnapshot != null)
-            return FilterAndSort(_latestSnapshot.Items, isLive: true);
-
-        return FilterAndSort(_cachedPeriodItems, isLive: false);
+            FilterAndSortInto(_latestSnapshot.Items, isLive: true, copy);
+        else
+            FilterAndSortInto(_cachedPeriodItems, isLive: false, copy);
+        return copy;
     }
 
-    private List<TrafficDisplayItem> FilterAndSort(IEnumerable<TrafficDisplayItem> source, bool isLive)
+    private void FilterAndSortInto(IReadOnlyList<TrafficDisplayItem> source, bool isLive, List<TrafficDisplayItem> dest)
     {
+        dest.Clear();
         string keyword = TxtSearch.Text.Trim();
+        bool hasKeyword = keyword.Length > 0;
         bool hideZero = _settings.HideZeroTraffic;
 
-        IEnumerable<TrafficDisplayItem> query = source;
-
-        if (hideZero)
+        for (int i = 0; i < source.Count; i++)
         {
-            query = isLive
-                ? query.Where(x => x.TotalSpeedBps > 0 || x.PeriodTotalBytes > 0)
-                : query.Where(x => x.PeriodTotalBytes > 0);
+            var item = source[i];
+            if (hideZero)
+            {
+                if (isLive)
+                {
+                    if (item.TotalSpeedBps <= 0 && item.PeriodTotalBytes <= 0)
+                        continue;
+                }
+                else if (item.PeriodTotalBytes <= 0)
+                {
+                    continue;
+                }
+            }
+
+            if (hasKeyword &&
+                !ContainsIgnoreCase(item.DisplayName, keyword) &&
+                !ContainsIgnoreCase(item.ProcessName, keyword) &&
+                !ContainsIgnoreCase(item.ExecutablePath, keyword) &&
+                !ContainsIgnoreCase(item.PidLabel, keyword))
+            {
+                continue;
+            }
+
+            dest.Add(item);
         }
 
-        if (!string.IsNullOrEmpty(keyword))
+        if (dest.Count > 1)
         {
-            query = query.Where(x =>
-                ContainsIgnoreCase(x.DisplayName, keyword) ||
-                ContainsIgnoreCase(x.ProcessName, keyword) ||
-                ContainsIgnoreCase(x.ExecutablePath, keyword) ||
-                ContainsIgnoreCase(x.PidLabel, keyword));
+            dest.Sort(GetSortComparison(isLive));
         }
-
-        query = (_sortColumn, _sortDescending) switch
-        {
-            ("Name", true) => query.OrderByDescending(x => x.DisplayName, StringComparer.OrdinalIgnoreCase),
-            ("Name", false) => query.OrderBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase),
-            ("Pid", true) => query.OrderByDescending(x => x.Pid ?? -1),
-            ("Pid", false) => query.OrderBy(x => x.Pid ?? int.MaxValue),
-            ("UpSpeed", true) => query.OrderByDescending(x => x.UploadSpeedBps).ThenByDescending(x => x.PeriodUploadBytes),
-            ("UpSpeed", false) => query.OrderBy(x => x.UploadSpeedBps).ThenBy(x => x.PeriodUploadBytes),
-            ("DownSpeed", true) => query.OrderByDescending(x => x.DownloadSpeedBps).ThenByDescending(x => x.PeriodDownloadBytes),
-            ("DownSpeed", false) => query.OrderBy(x => x.DownloadSpeedBps).ThenBy(x => x.PeriodDownloadBytes),
-            ("TotalUp", true) => query.OrderByDescending(x => x.PeriodUploadBytes),
-            ("TotalUp", false) => query.OrderBy(x => x.PeriodUploadBytes),
-            ("TotalDown", true) => query.OrderByDescending(x => x.PeriodDownloadBytes),
-            ("TotalDown", false) => query.OrderBy(x => x.PeriodDownloadBytes),
-            ("GrandTotal", true) => query.OrderByDescending(x => x.PeriodTotalBytes),
-            ("GrandTotal", false) => query.OrderBy(x => x.PeriodTotalBytes),
-            _ => isLive
-                ? query.OrderByDescending(x => x.TotalSpeedBps).ThenByDescending(x => x.PeriodTotalBytes)
-                : query.OrderByDescending(x => x.PeriodTotalBytes)
-        };
-
-        return query.ToList();
     }
 
+    private Comparison<TrafficDisplayItem> GetSortComparison(bool isLive)
+    {
+        return (_sortColumn, _sortDescending) switch
+        {
+            ("Name", true) => CmpNameDesc,
+            ("Name", false) => CmpNameAsc,
+            ("Pid", true) => CmpPidDesc,
+            ("Pid", false) => CmpPidAsc,
+            ("UpSpeed", true) => CmpUpSpeedDesc,
+            ("UpSpeed", false) => CmpUpSpeedAsc,
+            ("DownSpeed", true) => CmpDownSpeedDesc,
+            ("DownSpeed", false) => CmpDownSpeedAsc,
+            ("TotalUp", true) => CmpTotalUpDesc,
+            ("TotalUp", false) => CmpTotalUpAsc,
+            ("TotalDown", true) => CmpTotalDownDesc,
+            ("TotalDown", false) => CmpTotalDownAsc,
+            ("GrandTotal", true) => CmpGrandTotalDesc,
+            ("GrandTotal", false) => CmpGrandTotalAsc,
+            _ => isLive ? CmpDefaultLive : CmpGrandTotalDesc
+        };
+    }
+
+    /// <summary>
+    /// 基于 RowKey 的原地差分同步：复用既有 TrafficRowViewModel，仅对差异项执行 RemoveAt/Insert/Move，
+    /// 彻底消除网速排名变动时的整表 Clear()、闪烁、滚动抖动与重复 ViewModel/图标分配。
+    /// </summary>
     private void BindItemsToList(List<TrafficDisplayItem> items)
     {
         long maxTotalBytes = 0;
@@ -909,61 +1356,68 @@ public partial class MainWindow : Window
                 maxTotalBytes = items[i].PeriodTotalBytes;
         }
 
-        // 快速路径：行数量与 RowKey 顺序未变化时原地刷新属性，零容器重建、零滚动抖动
-        if (_rows.Count == items.Count)
+        // 1. 标记目标行集合并反向移除消失的行
+        _targetKeysBuffer.Clear();
+        for (int i = 0; i < items.Count; i++)
         {
-            bool sameOrder = true;
-            for (int i = 0; i < items.Count; i++)
-            {
-                if (!string.Equals(_rows[i].Source.RowKey, items[i].RowKey, StringComparison.Ordinal))
-                {
-                    sameOrder = false;
-                    break;
-                }
-            }
+            _targetKeysBuffer.Add(items[i].RowKey);
+        }
 
-            if (sameOrder)
+        for (int i = _rows.Count - 1; i >= 0; i--)
+        {
+            string key = _rows[i].Source.RowKey;
+            if (!_targetKeysBuffer.Contains(key))
             {
-                for (int i = 0; i < items.Count; i++)
-                {
-                    double share = maxTotalBytes > 0 ? (double)items[i].PeriodTotalBytes / maxTotalBytes : 0.0;
-                    _rows[i].Update(items[i], share);
-                }
-
-                UpdateEmptyState();
-                return;
+                _rows.RemoveAt(i);
+                _rowMap.Remove(key);
             }
         }
 
-        string? selectedRowKey = (LstTraffic.SelectedItem as TrafficRowViewModel)?.Source.RowKey;
-
-        _rows.Clear();
-        TrafficRowViewModel? reselect = null;
+        // 2. 按目标顺序原地更新、移动或插入差异行
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i];
             double share = maxTotalBytes > 0 ? (double)item.PeriodTotalBytes / maxTotalBytes : 0.0;
-            var vm = new TrafficRowViewModel(item, _iconService.GetIcon(item.ExecutablePath), share);
-            _rows.Add(vm);
-            if (selectedRowKey != null && string.Equals(item.RowKey, selectedRowKey, StringComparison.Ordinal))
+
+            if (_rowMap.TryGetValue(item.RowKey, out var existingVm))
             {
-                reselect = vm;
+                existingVm.Update(item, share);
+                if (!ReferenceEquals(_rows[i], existingVm))
+                {
+                    int currentIndex = FindRowIndexFrom(existingVm, i + 1);
+                    if (currentIndex > i)
+                    {
+                        _rows.Move(currentIndex, i);
+                    }
+                }
+            }
+            else
+            {
+                var vm = new TrafficRowViewModel(item, _iconService.GetIcon(item.ExecutablePath), share);
+                _rowMap[item.RowKey] = vm;
+                _rows.Insert(i, vm);
             }
         }
 
-        if (reselect != null)
-        {
-            LstTraffic.SelectedItem = reselect;
-        }
-
         UpdateEmptyState();
+    }
+
+    private int FindRowIndexFrom(TrafficRowViewModel target, int startIndex)
+    {
+        for (int i = startIndex; i < _rows.Count; i++)
+        {
+            if (ReferenceEquals(_rows[i], target))
+                return i;
+        }
+        return -1;
     }
 
     private void UpdateEmptyState()
     {
         if (_rows.Count > 0)
         {
-            EmptyStatePanel.Visibility = Visibility.Collapsed;
+            if (EmptyStatePanel.Visibility != Visibility.Collapsed)
+                EmptyStatePanel.Visibility = Visibility.Collapsed;
             return;
         }
 
@@ -1038,6 +1492,13 @@ public partial class MainWindow : Window
         base.OnClosing(e);
     }
 
+    protected override void OnClosed(EventArgs e)
+    {
+        _searchDebounceTimer.Stop();
+        _iconService.IconLoaded -= OnIconLoadedFromBackground;
+        base.OnClosed(e);
+    }
+
     private void OnListSizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (e.WidthChanged)
@@ -1049,14 +1510,14 @@ public partial class MainWindow : Window
     private void OnDatePickerPopupOpened(object? sender, EventArgs e)
     {
         DateTime today = ParseTodayDate(_aggregator.CurrentDate);
-        _datesWithData = _storage.GetDatesWithData(today.AddDays(-29), today.AddDays(-1));
-
         DateTime focusDate = _selectedKind == DateRangeKind.SingleDay && _selectedSingleDate.HasValue
             ? _selectedSingleDate.Value
             : today;
         _calendarDisplayMonth = new DateTime(focusDate.Year, focusDate.Month, 1);
 
+        // 先使用已缓存的有效日期瞬间渲染弹出，再异步刷新校验（命中内存缓存时几乎无感）
         RenderCalendarPopup();
+        RefreshDateSelectorAsync();
     }
 
     private void OnPresetTodayClick(object sender, RoutedEventArgs e)
@@ -1092,10 +1553,12 @@ public partial class MainWindow : Window
         TxtSearchPlaceholder.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
         BtnClearSearch.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
 
-        if (IsViewingToday && _latestSnapshot != null)
-            RenderTodayView(_latestSnapshot);
+        // 120ms 防抖且仅局部过滤列表，避免每次键入重绘顶部遥测卡片与波形图
+        _searchDebounceTimer.Stop();
+        if (empty)
+            RefreshFilteredListOnly();
         else
-            RenderPeriodView();
+            _searchDebounceTimer.Start();
     }
 
     private void OnClearSearchClick(object sender, RoutedEventArgs e)
@@ -1111,7 +1574,9 @@ public partial class MainWindow : Window
 
         _settings.HideZeroTraffic = ChkHideZero.IsChecked == true;
         _settings.MergeSameAppProcesses = ChkMergeSameApp.IsChecked == true;
-        _storage.SaveSettings(_settings);
+        var storage = _storage;
+        var settings = _settings;
+        Task.Run(() => storage.SaveSettings(settings));
 
         if (IsViewingToday && _latestSnapshot != null)
         {
@@ -1121,7 +1586,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            RenderPeriodView();
+            RefreshFilteredListOnly();
         }
     }
 
@@ -1141,11 +1606,7 @@ public partial class MainWindow : Window
         }
 
         UpdateColumnHeaderSortIndicators();
-
-        if (IsViewingToday && _latestSnapshot != null)
-            RenderTodayView(_latestSnapshot);
-        else
-            RenderPeriodView();
+        RefreshFilteredListOnly();
     }
 
     private void OnAutoStartCheckClick(object sender, RoutedEventArgs e)
